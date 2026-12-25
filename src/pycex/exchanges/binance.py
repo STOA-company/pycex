@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from pycex.auth import binance_headers, binance_sign
@@ -211,7 +211,7 @@ class Binance(BaseExchange):
         # https://raw.githubusercontent.com/binance/binance-spot-api-docs/master/rest-api.md
         async with self._rate_limiter.request("query", weight=2):
             data = await self._http.get(self._p("ticker"), params={"symbol": native})
-        return _parse_ticker(symbol, data)
+        return _parse_ticker(symbol, _expect_dict(data, f"ticker for {symbol}"))
 
     async def fetch_order_book(self, symbol: str, *, limit: int = 20) -> OrderBook:
         native = self.to_native(symbol)
@@ -221,7 +221,7 @@ class Binance(BaseExchange):
             weight = 5 if limit <= 100 else 25 if limit <= 500 else 50 if limit <= 1000 else 250
         async with self._rate_limiter.request("query", weight=weight):
             data = await self._http.get(self._p("depth"), params={"symbol": native, "limit": limit})
-        return _parse_order_book(symbol, data)
+        return _parse_order_book(symbol, _expect_dict(data, f"order book for {symbol}"))
 
     async def _fetch_candles_page(
         self, native: str, timeframe: str, *, since: int | None, until: int | None, limit: int
@@ -241,18 +241,19 @@ class Binance(BaseExchange):
             weight = 2
         async with self._rate_limiter.request("query", weight=weight):
             data = await self._http.get(self._p("klines"), params=params)
-        return [_parse_candle(k) for k in data]
+        return [_parse_candle(k) for k in _expect_list(data, "candles")]
 
     async def fetch_trades(self, symbol: str, *, limit: int = 100) -> list[Trade]:
         native = self.to_native(symbol)
         async with self._rate_limiter.request("query", weight=5 if self.market_type == "linear" else 25):
             data = await self._http.get(self._p("trades"), params={"symbol": native, "limit": limit})
-        return [_parse_trade(symbol, t) for t in data]
+        return [_parse_trade(symbol, t) for t in _expect_list(data, "trades")]
 
     async def fetch_markets(self, *, symbols: Sequence[str] | None = None) -> list[Market]:
         async with self._rate_limiter.request("query", weight=1 if self.market_type == "linear" else 20):
             data = await self._http.get(self._p("exchangeInfo"))
-        markets = [_parse_market(s, self.market_type) for s in data.get("symbols", [])]
+        payload = _expect_dict(data, "exchangeInfo")
+        markets = [_parse_market(s, self.market_type) for s in _rows_or_empty(payload.get("symbols"), "symbols")]
         self._markets = {m.native: m for m in markets}
         return select_markets(markets, symbols)
 
@@ -263,8 +264,8 @@ class Binance(BaseExchange):
             params = self._signed_params()
             data = await self._http.get(self._p("balance"), params=params, headers=self._auth_headers())
         if self.market_type == "linear":
-            return _parse_balance_linear(data)
-        return _parse_balance(data)
+            return _parse_balance_linear(_expect_list(data, "balance"))
+        return _parse_balance(_expect_dict(data, "balance"))
 
     async def fetch_positions(self, symbols: list[str] | None = None) -> list[Position]:
         if self.market_type != "linear":
@@ -274,7 +275,7 @@ class Binance(BaseExchange):
             data = await self._http.get(self._p("positionRisk"), params=params, headers=self._auth_headers())
         positions = [
             _parse_position(self.from_native(str(p.get("symbol", ""))), p)
-            for p in data
+            for p in _expect_list(data, "positions")
             if float(p.get("positionAmt", 0) or 0) != 0
         ]
         if symbols is not None:
@@ -288,7 +289,7 @@ class Binance(BaseExchange):
         native = self.to_native(symbol)
         async with self._rate_limiter.request("query", weight=1):
             data = await self._http.get(self._p("premiumIndex"), params={"symbol": native})
-        return _parse_funding(symbol, data)
+        return _parse_funding(symbol, _expect_dict(data, f"funding rate for {symbol}"))
 
     # ── Trading ──
 
@@ -319,19 +320,19 @@ class Binance(BaseExchange):
             "symbol": native,
             "side": side.upper(),
             "type": order_type.upper(),
-            "quantity": str(amount),
+            "quantity": _wire_number(amount, field="quantity", exchange="binance"),
         }
         if reduce_only:
             params["reduceOnly"] = "true"
         if client_order_id is not None:
             params["newClientOrderId"] = client_order_id
         if price is not None:
-            params["price"] = str(price)
+            params["price"] = _wire_number(price, field="price", exchange="binance")
             params["timeInForce"] = "GTC"
         async with self._rate_limiter.request("order", weight=1):
             params = self._signed_params(params)
             data = await self._http.post(self._p("order"), params=params, headers=self._auth_headers())
-        order = _parse_order(symbol, data)
+        order = _parse_order(symbol, _expect_order_ack(data, "create_order"))
         if attached:
             order.raw = {**order.raw, "attached_exits": pending()}
         return order
@@ -371,7 +372,8 @@ class Binance(BaseExchange):
             )
             async with self._rate_limiter.request("order", weight=1):
                 data = await self._http.post("/fapi/v1/algoOrder", params=params, headers=self._auth_headers())
-            if isinstance(data, dict) and int(data.get("code", 0)) < 0:
+            data = _expect_dict(data, "algoOrder")
+            if int(data.get("code", 0)) < 0:
                 raise _map_error(str(data["code"]), str(data.get("msg", "protection rejected")))
             return {"algo_id": str(data.get("algoId") or ""), "state": data.get("algoStatus", "NEW")}
 
@@ -433,6 +435,7 @@ class Binance(BaseExchange):
                         headers=self._auth_headers(),
                         params=self._signed_params({"algoId": algo_id}),
                     )
+                data = _expect_dict(data, "cancel_algo_order")
                 success = str(data.get("algoId", "")) == str(algo_id) and str(data.get("code", 200)) == "200"
                 results.append({"algo_id": algo_id, "status": "cancelled" if success else "failed", "raw": data})
             except PyCexError as exc:
@@ -513,7 +516,7 @@ class Binance(BaseExchange):
         async with self._rate_limiter.request("order", weight=1):
             params = self._signed_params({"symbol": native, "orderId": order_id})
             data = await self._http.delete(self._p("order"), params=params, headers=self._auth_headers())
-        return _parse_order(symbol, data)
+        return _parse_order(symbol, _expect_order_ack(data, "cancel_order"))
 
     async def fetch_order(self, order_id: str | None, symbol: str, *, client_order_id: str | None = None) -> Order:
         if bool(order_id) == bool(client_order_id):
@@ -523,7 +526,7 @@ class Binance(BaseExchange):
         async with self._rate_limiter.request("query", weight=1 if self.market_type == "linear" else 4):
             params = self._signed_params({"symbol": native, **lookup})
             data = await self._http.get(self._p("order"), params=params, headers=self._auth_headers())
-        return _parse_order(symbol, data)
+        return _parse_order(symbol, _expect_dict(data, "fetch_order"))
 
     async def fetch_open_orders(self, symbol: str | None = None) -> list[Order]:
         p: dict[str, Any] = {}
@@ -534,7 +537,7 @@ class Binance(BaseExchange):
         async with self._rate_limiter.request("query", weight=weight):
             params = self._signed_params(p)
             data = await self._http.get(self._p("openOrders"), params=params, headers=self._auth_headers())
-        return [_parse_order(self.from_native(o.get("symbol", "")), o) for o in data]
+        return [_parse_order(self.from_native(str(o.get("symbol") or "")), o) for o in _expect_list(data, "openOrders")]
 
     async def fetch_my_trades(
         self, symbol: str | None = None, *, since: int | None = None, limit: int | None = None
@@ -550,7 +553,60 @@ class Binance(BaseExchange):
         async with self._rate_limiter.request("query", weight=5 if self.market_type == "linear" else 20):
             params = self._signed_params(p)
             data = await self._http.get(self._p("userTrades"), params=params, headers=self._auth_headers())
-        return [_parse_my_trade(symbol, t) for t in data]
+        return [_parse_my_trade(symbol, t) for t in _expect_list(data, "myTrades")]
+
+
+# ── Wire guards ──
+
+
+def _wire_number(value: Any, *, field: str, exchange: str = "binance") -> str:
+    """Format a finite numeric value without exponent notation or rounding."""
+    if isinstance(value, bool):
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    text = str(value)
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        number = Decimal("NaN")
+    if not number.is_finite():
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    return format(number, "f") if "e" in text.lower() else text
+
+
+def _expect_dict(data: Any, what: str) -> dict[str, Any]:
+    if not isinstance(data, dict) or data.keys() == {"raw_text"}:
+        raise ExchangeError(
+            f"binance: response for {what} is not a Binance JSON object; outcome unknown", exchange="binance"
+        )
+    return data
+
+
+def _expect_list(data: Any, what: str) -> list[Any]:
+    if not isinstance(data, list):
+        raise ExchangeError(
+            f"binance: response for {what} is not a Binance JSON array; outcome unknown", exchange="binance"
+        )
+    return data
+
+
+def _rows_or_empty(value: Any, what: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ExchangeError(f"binance: malformed {what} list", exchange="binance")
+    return value
+
+
+def _expect_order_ack(data: Any, what: str) -> dict[str, Any]:
+    row = _expect_dict(data, what)
+    order_id = row.get("orderId")
+    if not order_id or isinstance(order_id, bool) or not str(order_id).strip():
+        raise ExchangeError(f"binance returned no orderId for {what}; outcome unknown, look it up", exchange="binance")
+    return row
 
 
 # ── Parsers ──
@@ -574,8 +630,8 @@ def _parse_ticker(symbol: str, d: dict[str, Any]) -> Ticker:
 def _parse_order_book(symbol: str, d: dict[str, Any]) -> OrderBook:
     return OrderBook(
         symbol=symbol,
-        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in d.get("bids", [])],
-        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in d.get("asks", [])],
+        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in _rows_or_empty(d.get("bids"), "bids")],
+        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in _rows_or_empty(d.get("asks"), "asks")],
         raw=d,
     )
 
@@ -621,7 +677,7 @@ def _parse_market(d: dict[str, Any], market_type: MarketType) -> Market:
     price_tick: float | None = None
     amount_step: float | None = None
     min_notional: float | None = None
-    for f in d.get("filters", []):
+    for f in _rows_or_empty(d.get("filters"), "filters"):
         ft = f.get("filterType")
         if ft == "PRICE_FILTER" and f.get("tickSize") is not None:
             price_tick = float(f["tickSize"])
@@ -648,7 +704,7 @@ def _parse_market(d: dict[str, Any], market_type: MarketType) -> Market:
 
 def _parse_balance(d: dict[str, Any]) -> Balance:
     entries = []
-    for b in d.get("balances", []):
+    for b in _rows_or_empty(d.get("balances"), "balances"):
         free = float(b["free"])
         locked = float(b["locked"])
         if free > 0 or locked > 0:
@@ -727,16 +783,16 @@ def _parse_my_trade(symbol: str, t: dict[str, Any]) -> MyTrade:
 
 def _parse_order(symbol: str, d: dict[str, Any]) -> Order:
     return Order(
-        id=str(d.get("orderId", "")),
+        id=str(d.get("orderId") or ""),
         client_order_id=d.get("clientOrderId") or None,
         symbol=symbol,
-        side=d.get("side", "").lower(),
-        type=d.get("type", "").lower(),
-        amount=float(d.get("origQty", 0)),
+        side=str(d.get("side") or "").lower(),
+        type=str(d.get("type") or "").lower(),
+        amount=float(d.get("origQty", 0) or 0),
         price=float(d["price"]) if d.get("price") and float(d["price"]) > 0 else None,
-        filled=float(d.get("executedQty", 0)),
-        status=d.get("status", ""),
-        timestamp=int(d.get("transactTime", 0) or d.get("time", 0) or d.get("updateTime", 0)),
+        filled=float(d.get("executedQty", 0) or 0),
+        status=str(d.get("status") or ""),
+        timestamp=int(d.get("transactTime", 0) or d.get("time", 0) or d.get("updateTime", 0) or 0),
         raw=d,
     )
 

@@ -32,6 +32,7 @@ from pycex.http import HTTPClient
 from pycex.models.balance import Balance, BalanceEntry
 from pycex.models.mytrade import MyTrade
 from pycex.models.order import Order
+from pycex.models.orderbook import OrderBook, OrderBookEntry
 from pycex.ratelimit import ExchangeRateLimiter, TokenBucket
 from pycex.symbols import MarketType
 
@@ -99,6 +100,8 @@ def _unwrap(data: Any) -> Any:
 
 
 def _money(value: Decimal | str | float, field: str) -> str:
+    if isinstance(value, bool):
+        raise InvalidOrderError(f"{field} must be a decimal", exchange="digitalx")
     try:
         d = Decimal(str(value))
     except InvalidOperation:
@@ -106,6 +109,23 @@ def _money(value: Decimal | str | float, field: str) -> str:
     if not d.is_finite() or d <= 0:
         raise InvalidOrderError(f"{field} must be finite and positive", exchange="digitalx")
     return format(d, "f")
+
+
+def _rows_or_empty(value: Any, what: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ExchangeError(f"Malformed {what} response", exchange="digitalx")
+    return value
+
+
+def _require_order_id(data: Any, what: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ExchangeError(f"Missing orderId for {what}; reconcile before resubmission", exchange="digitalx")
+    order_id = data.get("orderId")
+    if not order_id or isinstance(order_id, bool) or not str(order_id).strip():
+        raise ExchangeError(f"Missing orderId for {what}; reconcile before resubmission", exchange="digitalx")
+    return data
 
 
 def _order(symbol: str, d: dict[str, Any]) -> Order:
@@ -189,6 +209,29 @@ class DigitalX(Korbit):
             raise NetworkError("Digital X transport failure; reconcile before resubmission") from None
         return _unwrap(data)
 
+    async def fetch_order_book(self, symbol: str, *, limit: int = 20) -> OrderBook:
+        native = self.to_native(symbol)
+        async with self._rate_limiter.request("query"):
+            data = await self._http.get("/v2/orderbook", params={"symbol": native})
+        d = _unwrap(data)
+        if d is None:
+            return OrderBook(symbol=symbol, bids=[], asks=[], raw=data)
+        if not isinstance(d, dict):
+            raise ExchangeError("Malformed order book response", exchange=self.name)
+        return OrderBook(
+            symbol=symbol,
+            bids=[
+                OrderBookEntry(price=float(b["price"]), amount=float(b["qty"]))
+                for b in _rows_or_empty(d.get("bids"), "bids")
+            ],
+            asks=[
+                OrderBookEntry(price=float(a["price"]), amount=float(a["qty"]))
+                for a in _rows_or_empty(d.get("asks"), "asks")
+            ],
+            timestamp=int(d.get("timestamp", 0) or 0),
+            raw=d,
+        )
+
     async def create_order(
         self,
         symbol: str,
@@ -250,12 +293,13 @@ class DigitalX(Korbit):
             p["clientOrderId"] = client_order_id
             self._sent_ids.add(client_order_id)  # before first await, also retained after unknown outcomes
         data = await self._private("POST", "/v2/orders", p)
-        if not isinstance(data, dict) or not data.get("orderId"):
-            raise ExchangeError("Missing orderId; reconcile before resubmission", exchange=self.name)
+        data = _require_order_id(data, "create_order")
         return _order(symbol, {**p, **data, "status": "pending"})
 
     async def cancel_order(self, order_id: str, symbol: str) -> Order:
-        await self._private("DELETE", "/v2/orders", {"symbol": self.to_native(symbol), "orderId": order_id})
+        ack = await self._private("DELETE", "/v2/orders", {"symbol": self.to_native(symbol), "orderId": order_id})
+        if isinstance(ack, dict) and "orderId" in ack:
+            _require_order_id(ack, "cancel_order")
         # DELETE acknowledges the request, not a completed cancellation.
         return await self.fetch_order(order_id, symbol)
 
@@ -264,20 +308,19 @@ class DigitalX(Korbit):
             raise InvalidOrderError("Provide exactly one of order_id or client_order_id", exchange=self.name)
         key = {"clientOrderId": client_order_id} if client_order_id else {"orderId": order_id}
         data = await self._private("GET", "/v2/orders", {"symbol": self.to_native(symbol), **key})
-        if not isinstance(data, dict) or not data.get("orderId"):
-            raise ExchangeError("Malformed order response", exchange=self.name)
+        data = _require_order_id(data, "fetch_order")
         return _order(symbol, data)
 
     async def fetch_open_orders(self, symbol: str | None = None) -> list[Order]:
         if symbol is None:
             raise NotSupportedError("digitalx.fetch_open_orders requires symbol")
         data = await self._private("GET", "/v2/openOrders", {"symbol": self.to_native(symbol), "limit": 1000})
-        return [_order(symbol, d) for d in data]
+        return [_order(symbol, d) for d in _rows_or_empty(data, "open orders")]
 
     async def fetch_balance(self) -> Balance:
         data = await self._private("GET", "/v2/balance")
         entries = []
-        for d in data:
+        for d in _rows_or_empty(data, "balance"):
             free = Decimal(d["available"])
             locked = Decimal(d["tradeInUse"]) + Decimal(d["withdrawalInUse"])
             entries.append(
@@ -289,7 +332,7 @@ class DigitalX(Korbit):
                     locked_exact=locked,
                 )
             )
-        return Balance(assets=entries, raw=data)
+        return Balance(assets=entries, raw=[] if data is None else data)
 
     async def fetch_available_balance_exact(self, asset: str) -> Decimal:
         entry = (await self.fetch_balance()).get(asset)
@@ -320,5 +363,5 @@ class DigitalX(Korbit):
                 timestamp=d["tradedAt"],
                 raw=d,
             )
-            for d in data
+            for d in _rows_or_empty(data, "trades")
         ]
