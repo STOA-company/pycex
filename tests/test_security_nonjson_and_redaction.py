@@ -139,7 +139,8 @@ async def test_http_200_non_json_raises_exchange_error_on_market_and_account_cal
         with pytest.raises(ExchangeError, match="Non-JSON response") as exc_info:
             await call()
         assert exc_info.value.exchange == name
-        assert exc_info.value.code == 200
+        assert exc_info.value.code is None
+        assert exc_info.value.outcome_unknown is True
         assert not isinstance(exc_info.value, json.JSONDecodeError)
 
     await ex.close()
@@ -163,7 +164,8 @@ async def test_http_200_non_json_create_order_never_returns_empty_order(
     with pytest.raises(ExchangeError, match="Non-JSON response") as exc_info:
         await ex.create_order(symbol, "buy", "limit", 0.01, price=50_000.0)
     assert exc_info.value.exchange == name
-    assert exc_info.value.code == 200
+    assert exc_info.value.code is None
+    assert exc_info.value.outcome_unknown is True
     await ex.close()
 
 
@@ -497,3 +499,131 @@ def test_redact_utility_helpers() -> None:
     assert mapped["signature"] == REDACTED
     assert mapped["nested"]["private_key"] == REDACTED
     assert redact_text(f"raw {SYNTH_PASSPHRASE}", extra_secrets=(SYNTH_PASSPHRASE,)) == f"raw {REDACTED}"
+
+
+# ── P1 & P2 regression tests (Claude R1 rv-xfam-pycex-57) ──
+
+
+@pytest.mark.parametrize(
+    "kind,body",
+    [
+        ("html", "<html><body>502 Maintenance</body></html>"),
+        ("empty", ""),
+        ("truncated", '{"code":"00000","data":{"orderId":'),
+        ("json_list", "[]"),
+    ],
+    ids=["html", "empty", "truncated", "json_list"],
+)
+async def test_bitget_uta_create_order_reconciles_by_client_oid_on_200_malformed(kind: str, body: str) -> None:
+    """P1: HTTP 200 HTML/empty/truncated/[] on Bitget UTA place-order must lookup clientOid (1 lookup, 0 resends)."""
+    ex = _build_adapter("bitget")
+    ex._mark_uta()
+    places: list[str] = []
+    lookups: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v3/trade/place-order":
+            payload = json.loads(req.content.decode())
+            places.append(payload["clientOid"])
+            return httpx.Response(200, text=body)
+        if req.url.path == "/api/v3/trade/order-info":
+            oid = req.url.params.get("clientOid", "")
+            lookups.append(oid)
+            return httpx.Response(200, json={"code": "00000", "data": [{"orderId": "LIVE-1", "clientOid": oid}]})
+        raise AssertionError(f"Unexpected path {req.url.path}")
+
+    ex._http.set_transport_factory(lambda: httpx.MockTransport(handler))
+    order = await ex.create_order("BTC/USDT", "buy", "limit", 0.01, price=50_000.0)
+    assert order.id == "LIVE-1"
+    assert len(places) == 1
+    assert lookups == places
+    await ex.close()
+
+
+async def test_bitget_uta_create_order_unresolved_lookup_preserves_client_oid() -> None:
+    """P1: When UTA clientOid lookup returns empty, raised ExchangeError must preserve client_order_id."""
+    ex = _build_adapter("bitget")
+    ex._mark_uta()
+    sent_oids: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v3/trade/place-order":
+            sent_oids.append(json.loads(req.content.decode())["clientOid"])
+            return httpx.Response(200, text="<html>empty</html>")
+        if req.url.path == "/api/v3/trade/order-info":
+            return httpx.Response(200, json={"code": "00000", "data": []})
+        raise AssertionError(f"Unexpected path {req.url.path}")
+
+    ex._http.set_transport_factory(lambda: httpx.MockTransport(handler))
+    with pytest.raises(ExchangeError) as exc_info:
+        await ex.create_order("BTC/USDT", "buy", "limit", 0.01, price=50_000.0)
+    assert len(sent_oids) == 1
+    assert exc_info.value.outcome_unknown is True
+    assert exc_info.value.code is None
+    assert exc_info.value.client_order_id == sent_oids[0]
+    assert sent_oids[0] in str(exc_info.value)
+    await ex.close()
+
+
+def test_secret_providers_thread_safe_and_exc_info_redacted() -> None:
+    """P2-1 & P2-4: Concurrent WeakSet registration/read never raises RuntimeError, and exc_info is redacted."""
+    import threading
+
+    from pycex.redact import SecretRedactingFilter, _active_secrets, register_secret_source
+
+    errors: list[BaseException] = []
+
+    class _Dummy:
+        def _redaction_secrets(self) -> tuple[str, ...]:
+            return (SYNTH_API_KEY,)
+
+    def writer() -> None:
+        try:
+            for _ in range(300):
+                register_secret_source(_Dummy())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def reader() -> None:
+        try:
+            for _ in range(300):
+                _active_secrets()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader), threading.Thread(target=writer)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+    # P2-4: logger.exception exc_info tracebacks are redacted by SecretRedactingFilter
+    flt = SecretRedactingFilter()
+    holder = _Dummy()
+    register_secret_source(holder)
+    try:
+        raise RuntimeError(f"boom with {SYNTH_API_KEY}")
+    except RuntimeError:
+        import sys
+
+        rec = logging.LogRecord("pycex", logging.ERROR, __file__, 1, "failed", (), sys.exc_info())
+    assert flt.filter(rec) is True
+    assert rec.exc_text is not None
+    assert SYNTH_API_KEY not in rec.exc_text
+    assert REDACTED in rec.exc_text
+
+
+def test_safe_body_preview_linear_on_large_adversarial_body() -> None:
+    """P2-2: 100KB adversarial hex HTML completes quickly without quadratic regex backtracking."""
+    import time
+
+    from pycex.http import _safe_body_preview
+
+    huge = f"<html>{SYNTH_API_KEY} " + ("a" * 100_000) + "</html>"
+    t0 = time.monotonic()
+    preview = _safe_body_preview(huge, extra_secrets=(SYNTH_API_KEY,))
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5, f"_safe_body_preview took {elapsed:.3f}s"
+    assert SYNTH_API_KEY not in preview
+    assert REDACTED in preview

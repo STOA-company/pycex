@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import weakref
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -121,10 +122,10 @@ _GENERIC_WORDS: frozenset[str] = frozenset(
 )
 
 _PEM_BLOCK_RE = re.compile(
-    r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}",
+    r"-{5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-{5}[\s\S]{0,8192}?-{5}END [A-Z0-9 ]{0,40}PRIVATE KEY-{5}",
 )
 _PEM_TRUNCATED_RE = re.compile(
-    r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}[^\n]*",
+    r"-{5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-{5}[^\n]{0,512}",
 )
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
@@ -133,7 +134,7 @@ _BEARER_RE = re.compile(
     r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}",
 )
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@",
+    r"([a-zA-Z][a-zA-Z0-9+.-]{0,15}://)([^/\s@]{1,256})@",
 )
 
 # Matches httpcore / httpx debug header tuples like (b'authorization', b'Bearer ...')
@@ -182,17 +183,21 @@ _UNQUOTED_KV_RE = re.compile(
     rf"(?i)((?<![A-Za-z0-9_-])(?:{_KV_FIELDS_ALT})\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?[^\s&'\",;)}}\]]+",
 )
 
+_SECRET_PROVIDERS_LOCK = threading.RLock()
 _SECRET_PROVIDERS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def register_secret_source(obj: Any) -> None:
     """Track an active object exposing ``_redaction_secrets()`` without pinning it in memory."""
-    _SECRET_PROVIDERS.add(obj)
+    with _SECRET_PROVIDERS_LOCK:
+        _SECRET_PROVIDERS.add(obj)
 
 
 def _active_secrets() -> list[str]:
+    with _SECRET_PROVIDERS_LOCK:
+        snapshot = list(_SECRET_PROVIDERS)
     out: list[str] = []
-    for obj in list(_SECRET_PROVIDERS):
+    for obj in snapshot:
         fn: Callable[[], Iterable[str]] | None = getattr(obj, "_redaction_secrets", None)
         if fn is None:
             continue
@@ -330,21 +335,29 @@ def redact_mapping(data: Mapping[str, Any] | None, *, extra_secrets: Iterable[st
     return out
 
 
+_EXC_FORMATTER = logging.Formatter()
+
+
 class SecretRedactingFilter(logging.Filter):
     """Logging filter that strips secrets, signatures, and auth headers from log records."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        secrets = _active_secrets()
         try:
-            rendered = record.getMessage()
+            secrets = _active_secrets()
+            try:
+                rendered = record.getMessage()
+            except Exception:
+                rendered = str(record.msg)
+            redacted = redact_text(rendered, extra_secrets=secrets)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = _EXC_FORMATTER.formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = redact_text(record.exc_text, extra_secrets=secrets)
         except Exception:
-            rendered = str(record.msg)
-        redacted = redact_text(rendered, extra_secrets=secrets)
-        if redacted != rendered:
-            record.msg = redacted
-            record.args = ()
-        if record.exc_text:
-            record.exc_text = redact_text(record.exc_text, extra_secrets=secrets)
+            return True
         return True
 
 

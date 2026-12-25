@@ -27,10 +27,14 @@ install_log_redaction()
 
 def _safe_body_preview(text: str, *, extra_secrets: Iterable[str] = (), limit: int = 200) -> str:
     """Redact and truncate a non-JSON response body for safe inclusion in error messages."""
-    cleaned = redact_text(text, extra_secrets=extra_secrets).strip()
+    # Bound input size before regex redaction to prevent event-loop stalls on huge bodies,
+    # keeping enough headroom so secrets straddling the display cutoff are still redacted.
+    max_scan = max(limit * 16, 4096)
+    snippet = text[:max_scan]
+    cleaned = redact_text(snippet, extra_secrets=extra_secrets).strip()
     if not cleaned:
         return "(empty body)"
-    if len(cleaned) > limit:
+    if len(cleaned) > limit or len(text) > max_scan:
         return cleaned[:limit] + "..."
     return cleaned
 
@@ -398,8 +402,9 @@ class HTTPClient:
             label = self._exchange or "exchange"
             raise ExchangeError(
                 f"Non-JSON response from {label} (HTTP {resp.status_code}): {preview}",
-                code=resp.status_code,
+                code=None,
                 exchange=self._exchange,
+                outcome_unknown=True,
             )
         return data
 

@@ -42,9 +42,19 @@ class AuthenticationError(PyCexError):
 class ExchangeError(PyCexError):
     """Error returned by the exchange API."""
 
-    def __init__(self, message: str, *, code: str | int | None = None, exchange: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | int | None = None,
+        exchange: str = "",
+        outcome_unknown: bool = False,
+        client_order_id: str | None = None,
+    ) -> None:
         self.code = code
         self.exchange = exchange
+        self.outcome_unknown = outcome_unknown
+        self.client_order_id = client_order_id
         super().__init__(message)
 
 
