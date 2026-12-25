@@ -1188,8 +1188,8 @@ def _parse_ticker(symbol: str, d: dict[str, Any]) -> Ticker:
 def _parse_order_book(symbol: str, d: dict[str, Any]) -> OrderBook:
     return OrderBook(
         symbol=symbol,
-        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in d.get("bids", [])],
-        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in d.get("asks", [])],
+        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in d.get("bids") or []],
+        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in d.get("asks") or []],
         timestamp=int(d.get("ts", 0) or 0),
         raw=d,
     )

@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `50120` (function permission), `50123` (coin permission), `50030`, `50035`, `50101`, `50103`-`50107`, `50119`.
   **Behaviour change:** these were `ExchangeError`, and `AuthenticationError` is not a subclass of it, so
   `except ExchangeError` no longer catches them.
-- OKX: `50001`/`50013` are `retryable`; `50040`, `50061` and body code `429` are `RateLimitError`. `50004` and `50026`
+- OKX: `50001`/`50013` are `retryable` on every call except `create_order`; `50040`, `50061` and body code `429` are `RateLimitError`. `50004` and `50026`
   stay non-retryable because an order may have been placed.
 
 ### Changed

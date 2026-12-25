@@ -21,6 +21,7 @@ citations.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -958,4 +959,65 @@ async def test_non_finite_order_numbers_are_refused_before_sending(make_bitget, 
     with pytest.raises(InvalidOrderError):
         await ex.create_order("BTC/USDT", "buy", "limit", 1, bad)
     assert seen == []
+    await ex.close()
+
+
+# ── failure and timing around one order (2026-12-25) ──
+
+
+async def test_uta_lookup_that_also_fails_raises_and_never_resends(make_bitget) -> None:
+    ex = make_bitget("spot", True)
+    seen = _serve(ex, "<html></html>", "<html></html>")
+    with pytest.raises(ExchangeError, match="outcome unknown"):
+        await ex.create_order("BTC/USDT", "buy", "limit", 0.01, 50000, client_order_id="mine")
+    assert [r.method for r in seen] == ["POST", "GET"]
+    await ex.close()
+
+
+async def test_same_client_id_twice_at_once_places_one_order(make_bitget) -> None:
+    """The first answer is lost, the second is refused as a duplicate: one venue order, both ids kept as sent."""
+    ex = make_bitget("spot")
+    booked: list[str] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        oid = json_lib.loads(request.content)["clientOid"]
+        if oid in booked:
+            return httpx.Response(400, json={"code": "40786", "msg": "Duplicate clientOid", "data": None})
+        booked.append(oid)
+        return httpx.Response(200, json=_ok(None))
+
+    ex._http.set_transport_factory(lambda: httpx.MockTransport(handle))
+    calls = [ex.create_order("BTC/USDT", "buy", "limit", 0.01, 50000, client_order_id="mine") for _ in range(2)]
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    assert booked == ["mine"]
+    assert sorted(type(r).__name__ for r in results) == ["DuplicateOrderError", "ExchangeError"]
+    await ex.close()
+
+
+async def test_read_fails_once_then_succeeds(make_bitget) -> None:
+    ex = make_bitget("linear")
+    _serve(ex, "<html></html>", _ok({"entrustedList": None}))
+    with pytest.raises(ExchangeError):
+        await ex.fetch_open_orders()
+    assert await ex.fetch_open_orders() == []
+    await ex.close()
+
+
+async def test_lost_protection_answer_is_unknown_and_not_sent_again(make_bitget) -> None:
+    ex = make_bitget("linear")
+    market = load_fixture("bitget", "markets_linear")
+    seen = _serve(ex, market, "<html></html>")
+    args = ("BTC/USDT:USDT", "buy", "7", "mine", "0.01")
+    state = await ex.ensure_attached_exits(*args, sl_px=50000)
+    assert state["status"] == "unknown"
+    assert (await ex.ensure_attached_exits(*args, sl_px=50000, existing=state))["status"] == "unknown"
+    assert [r.method for r in seen] == ["GET", "POST"]
+    await ex.close()
+
+
+async def test_one_sided_book_with_null(make_bitget) -> None:
+    ex = make_bitget()
+    _serve(ex, _ok({"bids": [["1", "1"]], "asks": None, "ts": "1"}))
+    book = await ex.fetch_order_book("BTC/USDT")
+    assert book.asks == [] and book.bids[0].price == 1
     await ex.close()

@@ -569,9 +569,16 @@ class OKX(BaseExchange):
         # one-way mode (OKX's default). A hedge-mode account requires
         # posSide="long"/"short" on every order — see module docstring.
         body_str = json.dumps(body)
-        async with self._rate_limiter.request("order"):
-            data = await self._http.post_raw(path, body=body_str, headers=self._auth_headers("POST", path, body_str))
-        r = _check_order_response(data)
+        try:
+            async with self._rate_limiter.request("order"):
+                data = await self._http.post_raw(
+                    path, body=body_str, headers=self._auth_headers("POST", path, body_str)
+                )
+            r = _check_order_response(data)
+        except ExchangeError as exc:
+            if exc.code in _TEMPORARY_CODES and not isinstance(exc, RateLimitError):
+                exc.retryable = False  # the order may be live: look it up, never resend on this flag
+            raise
         quote_amount = is_spot_market and body["tgtCcy"] == "quote_ccy"
         return Order(
             id=r.get("ordId", ""),
@@ -685,8 +692,8 @@ def _parse_ticker(symbol: str, d: dict[str, Any]) -> Ticker:
 def _parse_order_book(symbol: str, d: dict[str, Any]) -> OrderBook:
     return OrderBook(
         symbol=symbol,
-        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in d.get("bids", [])],
-        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in d.get("asks", [])],
+        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in d.get("bids") or []],
+        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in d.get("asks") or []],
         timestamp=int(d.get("ts", 0)),
         raw=d,
     )
