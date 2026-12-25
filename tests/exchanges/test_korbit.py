@@ -469,6 +469,34 @@ async def test_success_false_on_http_200_is_mapped(httpx_mock: HTTPXMock) -> Non
     await ex.close()
 
 
+async def test_non_json_http_200_raises_exchange_error(httpx_mock: HTTPXMock) -> None:
+    """HTTP 200 non-JSON (e.g. maintenance/WAF HTML) becomes `{"raw_text": ...}` in
+    HTTPClient; `_unwrap` must raise ExchangeError instead of letting callers iterate
+    over the `'raw_text'` key (run 49867527971, 2026-12-16)."""
+    httpx_mock.add_response(status_code=200, text="<html>maintenance</html>")
+    ex = Korbit()
+    with pytest.raises(ExchangeError, match="Non-JSON response from korbit"):
+        await ex.fetch_markets()
+    await ex.close()
+
+
+async def test_non_json_http_200_on_candles_raises_exchange_error(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(status_code=200, text="<html>maintenance</html>")
+    ex = Korbit()
+    with pytest.raises(ExchangeError, match="Non-JSON response from korbit"):
+        await ex.fetch_candles("BTC/KRW", "1h", limit=5)
+    await ex.close()
+
+
+async def test_non_json_http_200_on_create_order_raises_exchange_error(httpx_mock: HTTPXMock) -> None:
+    """A non-JSON HTTP 200 page must not silently produce Order(id='')."""
+    httpx_mock.add_response(method="POST", status_code=200, text="<html>maintenance</html>")
+    ex = Korbit(api_key="k", secret=SECRET)
+    with pytest.raises(ExchangeError, match="Non-JSON response from korbit"):
+        await ex.create_order("BTC/KRW", "buy", "limit", 0.01, price=50_000_000)
+    await ex.close()
+
+
 # ── client_order_id: POST/GET /v2/orders `clientOrderId`, regex [0-9a-zA-Z.:_-]{1,36} (docs trading.md) ──
 
 CID = "qtx-0123456789abcdef.:_-ABCDEF01"  # 33 chars, every allowed character class

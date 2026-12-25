@@ -369,7 +369,10 @@ def _unwrap(data: Any) -> Any:
 
     Raises the mapped error immediately when ``success`` is ``false`` — Korbit
     can return this with an HTTP 200 status, which ``HTTPClient``'s error_mapper
-    (only consulted for status >= 400) would otherwise miss.
+    (only consulted for status >= 400) would otherwise miss. Also rejects the
+    ``{"raw_text": ...}`` sentinel produced by ``HTTPClient`` when an HTTP 200
+    response body is not valid JSON (e.g. a maintenance or WAF HTML page), so
+    callers never iterate over the sentinel's key string.
     """
     if isinstance(data, dict) and data.get("success") is False:
         err = data.get("error") or {}
@@ -378,6 +381,9 @@ def _unwrap(data: Any) -> Any:
         if mapped is not None:
             raise mapped
         raise ExchangeError(err.get("message", "unknown error"), code=status, exchange="korbit")
+    if isinstance(data, dict) and data.keys() == {"raw_text"}:
+        preview = str(data["raw_text"]).strip()[:200]
+        raise ExchangeError(f"Non-JSON response from korbit: {preview}", exchange="korbit")
     if isinstance(data, dict) and "data" in data:
         return data["data"]
     return data
