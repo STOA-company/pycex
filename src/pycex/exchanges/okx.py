@@ -89,6 +89,7 @@ from pycex.exceptions import (
     SettlementPendingError,
     SymbolNotFoundError,
 )
+from pycex.exchanges._wire import wire_number
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance, BalanceEntry
 from pycex.models.candle import Candle
@@ -230,11 +231,17 @@ class OKX(BaseExchange):
             return f"{base}/{quote}:{quote}"
         return f"{base}/{quote}"
 
-    def _check(self, data: dict[str, Any]) -> list[Any]:
-        code = data.get("code", "0")
-        if code != "0":
-            raise _map_error(str(code), data.get("msg", "Unknown error"))
-        result: list[Any] = data.get("data", [])
+    def _check(self, data: Any, what: str = "response") -> list[Any]:
+        """Return the ``data`` array, or raise.
+
+        "Nothing there" is ``code "0"`` with ``data: []``. A body with no ``code`` (an
+        HTML page served as HTTP 200) or with ``data: null`` is an unanswered question,
+        and must never read as "no orders" / "no position".
+        """
+        _check_data_code(data, what)
+        result = data.get("data")
+        if not isinstance(result, list):
+            raise ExchangeError(f"okx: incomplete {what} (no data array)", exchange="okx")
         return result
 
     def _auth_headers(self, method: str, path: str, body: str = "") -> dict[str, str]:
@@ -334,9 +341,7 @@ class OKX(BaseExchange):
         path = "/api/v5/account/config"
         async with self._rate_limiter.request("query"):
             data = await self._http.get(path, headers=self._auth_headers("GET", path))
-        result = self._check(data)
-        if strict and (data.get("code") != "0" or not isinstance(data.get("data"), list)):
-            raise ExchangeError("okx: incomplete account configuration snapshot", exchange="okx")
+        result = self._check(data, "account configuration snapshot")  # the ``strict`` shape check, now always on
         row: dict[str, Any] = result[0] if result else {}
         level = str(row.get("acctLv") or "")
         if level:
@@ -382,7 +387,7 @@ class OKX(BaseExchange):
             data = await self._http.get(path, params=params, headers=self._auth_headers("GET", full_path))
         result = self._check(data)
         for account in result:
-            for detail in account.get("details", []):
+            for detail in account.get("details") or []:
                 if str(detail.get("ccy", "")).upper() == asset.upper():
                     return float(detail.get("availBal", 0) or 0)
         return 0.0
@@ -395,10 +400,8 @@ class OKX(BaseExchange):
         full_path = f"{path}?{urlencode(query)}"
         async with self._rate_limiter.request("query"):
             data = await self._http.get(path, params=query, headers=self._auth_headers("GET", full_path))
-        result = self._check(data)
+        result = self._check(data, "position snapshot")
         if include_flat:
-            if data.get("code") != "0" or not isinstance(data.get("data"), list):
-                raise ExchangeError("okx: incomplete position snapshot", exchange="okx")
             # A caller measuring flatness must not turn malformed rows into zero.
             for row in result:
                 try:
@@ -448,10 +451,7 @@ class OKX(BaseExchange):
         full_path = f"{path}?{urlencode(query)}"
         async with self._rate_limiter.request("query"):
             data = await self._http.get(path, params=query, headers=self._auth_headers("GET", full_path))
-        result = self._check(data)
-        if data.get("code") != "0" or not isinstance(data.get("data"), list):
-            raise ExchangeError("okx: incomplete leverage snapshot", exchange="okx")
-        return result
+        return self._check(data, "leverage snapshot")
 
     async def set_leverage(
         self, symbol: str, lever: float, mgn_mode: str = "cross", *, strict: bool = False
@@ -477,9 +477,7 @@ class OKX(BaseExchange):
         body_str = json.dumps(body)
         async with self._rate_limiter.request("query"):
             data = await self._http.post_raw(path, body=body_str, headers=self._auth_headers("POST", path, body_str))
-        result = self._check(data)
-        if strict and (data.get("code") != "0" or not isinstance(data.get("data"), list)):
-            raise ExchangeError("okx: incomplete leverage setting response", exchange="okx")
+        result = self._check(data, "leverage setting response")  # the ``strict`` shape check, now always on
         row: dict[str, Any] = result[0] if result else {}
         return row
 
@@ -529,7 +527,7 @@ class OKX(BaseExchange):
             "tdMode": td_mode,
             "side": side.lower(),
             "ordType": "limit" if order_type.lower() == "limit" else "market",
-            "sz": str(amount),
+            "sz": wire_number(amount, field="sz", exchange="okx"),
         }
         if client_order_id is not None:
             body["clOrdId"] = _validated_client_order_id(client_order_id)
@@ -566,7 +564,7 @@ class OKX(BaseExchange):
         if self._broker_code:
             body["tag"] = self._broker_code
         if price is not None:
-            body["px"] = str(price)
+            body["px"] = wire_number(price, field="px", exchange="okx")
         # posSide is intentionally omitted: this assumes the SWAP account is in
         # one-way mode (OKX's default). A hedge-mode account requires
         # posSide="long"/"short" on every order — see module docstring.
@@ -635,9 +633,7 @@ class OKX(BaseExchange):
             data = await self._http.get(
                 "/api/v5/trade/orders-pending", params=params or None, headers=self._auth_headers("GET", path)
             )
-        result = self._check(data)
-        if strict and (data.get("code") != "0" or not isinstance(data.get("data"), list)):
-            raise ExchangeError("okx: incomplete pending order snapshot", exchange="okx")
+        result = self._check(data, "pending order snapshot")  # the ``strict`` shape check, now always on
         return [_parse_order(self.from_native(o.get("instId", "")), o, self.market_type) for o in result]
 
     async def fetch_my_trades(
@@ -757,9 +753,9 @@ def _parse_market(d: dict[str, Any], market_type: MarketType) -> Market:
 def _parse_balance(result: list[Any], raw: dict[str, Any]) -> Balance:
     entries = []
     for account in result:
-        for detail in account.get("details", []):
-            free = float(detail.get("availBal", 0))
-            frozen = float(detail.get("frozenBal", 0))
+        for detail in account.get("details") or []:
+            free = float(detail.get("availBal", 0) or 0)
+            frozen = float(detail.get("frozenBal", 0) or 0)
             if free > 0 or frozen > 0:
                 entries.append(BalanceEntry(asset=detail["ccy"], free=free, locked=frozen))
     return Balance(assets=entries, raw=raw)
@@ -861,14 +857,43 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         remaining=float(remaining) if remaining is not None else None,
         remaining_exact=remaining,
         price=float(d["px"]) if d.get("px") and float(d["px"]) > 0 else None,
-        filled=float(d.get("accFillSz", 0)),
+        filled=float(d.get("accFillSz", 0) or 0),
         status=d.get("state", ""),
-        timestamp=int(d.get("cTime", 0)),
+        timestamp=int(d.get("cTime", 0) or 0),
         raw=d,
     )
 
 
 # ── Errors ──
+
+
+# https://www.okx.com/docs-v5/en/#error-code (read 2026-12-25).
+# The key itself is refused, or may not do this. Same request, same key -> same answer.
+# 50102 (timestamp expired) is left out on purpose: that is a clock problem, not a bad key.
+_AUTH_CODES = frozenset(
+    {
+        "50030",  # no permission to use this API endpoint
+        "50035",  # endpoint requires a key bound to an IP
+        "50101",  # key does not match current environment (live/demo)
+        "50103",  # OK-ACCESS-KEY empty
+        "50104",  # OK-ACCESS-PASSPHRASE empty
+        "50105",  # OK-ACCESS-PASSPHRASE incorrect
+        "50106",  # OK-ACCESS-SIGN empty
+        "50107",  # OK-ACCESS-TIMESTAMP empty
+        "50110",  # IP not in the key's whitelist
+        "50111",  # invalid OK-ACCESS-KEY
+        "50113",  # invalid signature
+        "50114",  # invalid authorization
+        "50119",  # key doesn't exist
+        "50120",  # key lacks permission for this function
+        "50123",  # key lacks trading permission for this crypto
+    }
+)
+# "429" is the bare HTTP status some proxies echo as the body code.
+_RATE_LIMIT_CODES = frozenset({"50011", "50040", "50061", "429"})
+# Venue says "unavailable/busy, try again later". 50004 (timeout) and 50026 (system error) are
+# NOT here: an order that got one of those may have been placed, so it must be looked up first.
+_TEMPORARY_CODES = frozenset({"50001", "50013"})
 
 
 def _map_error(code: str, msg: str) -> PyCexError:
@@ -877,23 +902,25 @@ def _map_error(code: str, msg: str) -> PyCexError:
     if code == "51008":
         # Not "you are broke" — "not settled yet". See SettlementPendingError.
         return SettlementPendingError(msg, code=code, exchange="okx")
-    if code in ("50111", "50113", "50114"):
-        return AuthenticationError(msg)
+    if code in _AUTH_CODES:
+        return AuthenticationError(msg, code=code, exchange="okx")
     if code == "51603":
         return OrderNotFoundError(msg, code=code, exchange="okx")
-    if code == "50011":
+    if code in _RATE_LIMIT_CODES:
         return RateLimitError(msg, code=code, exchange="okx")
     if code == "51016":
         # "Client order ID already exists." — https://www.okx.com/docs-v5/en/#error-code-rest-api-trade
         return DuplicateOrderError(msg, code=code, exchange="okx")
-    return ExchangeError(msg, code=code, exchange="okx")
+    err = ExchangeError(msg, code=code, exchange="okx")
+    err.retryable = code in _TEMPORARY_CODES
+    return err
 
 
 def _error_mapper(status: int, data: dict[str, Any]) -> PyCexError | None:
     code = data.get("code")
     if code is None:
         return None
-    return _map_error(str(code), str(data.get("msg", "Unknown error")))
+    return _map_error(str(code), str(data.get("msg") or "Unknown error"))
 
 
 def _attached_algo_orders(tp_px: float | None, sl_px: float | None) -> dict[str, str] | None:
@@ -929,7 +956,7 @@ def _num(value: float) -> str:
     keeps ``lever``, trigger prices and sizes in one shape instead of letting
     Python float repr decide. Fractional values keep their digits.
     """
-    return str(int(value)) if float(value).is_integer() else str(value)
+    return str(int(value)) if float(value).is_integer() else wire_number(value, field="number", exchange="okx")
 
 
 #: OKX ``clOrdId``: 1-32 alphanumeric characters (letters and digits only).
@@ -952,7 +979,7 @@ def _validated_client_order_id(value: str) -> str:
     return value
 
 
-def _check_order_response(data: dict[str, Any]) -> dict[str, Any]:
+def _check_order_response(data: Any) -> dict[str, Any]:
     """Return ``data[0]`` of an order/cancel response, raising the **per-item**
     rejection when there is one.
 
@@ -963,16 +990,21 @@ def _check_order_response(data: dict[str, Any]) -> dict[str, Any]:
     ``_check`` does — throws away the only informative field and reports every
     rejection as the meaningless code ``"1"``.
     """
-    rows = data.get("data") or []
-    row: dict[str, Any] = rows[0] if rows else {}
+    rows = data.get("data") if isinstance(data, dict) else None
+    row: dict[str, Any] = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
     if row:
         _raise_on_scode(row)
     _check_data_code(data)
+    if not row:
+        # Not a rejection: the order may be live. Code-less on purpose (see _attached.ensure).
+        raise ExchangeError("okx: order response has no result row; outcome unknown, look it up", exchange="okx")
     return row
 
 
-def _check_data_code(data: dict[str, Any]) -> None:
-    code = str(data.get("code", "0"))
+def _check_data_code(data: Any, what: str = "response") -> None:
+    if not isinstance(data, dict) or data.get("code") in (None, ""):
+        raise ExchangeError(f"okx: incomplete {what} (not an OKX JSON body); outcome unknown", exchange="okx")
+    code = str(data["code"])
     if code != "0":
         raise _map_error(code, str(data.get("msg", "") or "Unknown error"))
 
@@ -986,4 +1018,4 @@ def _raise_on_scode(item: dict[str, Any]) -> None:
     ``51603`` -> order not found, etc.)."""
     s_code = str(item.get("sCode", "0"))
     if s_code != "0":
-        raise _map_error(s_code, item.get("sMsg", "Unknown error"))
+        raise _map_error(s_code, str(item.get("sMsg") or "Unknown error"))

@@ -32,12 +32,15 @@ from pytest_httpx import HTTPXMock
 
 from pycex.exceptions import (
     AuthenticationError,
+    ExchangeError,
     InsufficientBalanceError,
+    InvalidOrderError,
     NotSupportedError,
     OrderNotFoundError,
     RateLimitError,
     SymbolNotFoundError,
 )
+from pycex.exchanges import bitget as bitget_module
 from pycex.exchanges.bitget import (
     Bitget,
     _map_error,
@@ -692,4 +695,267 @@ async def test_fetch_candles_page_spot_sorts_ascending(httpx_mock: HTTPXMock) ->
     ex = Bitget()
     candles = await ex._fetch_candles_page("BTCUSDT", "1d", since=None, until=None, limit=3)
     assert [c.timestamp for c in candles] == [1787875200000, 1787961600000, 1788048000000]
+    await ex.close()
+
+
+# ── null / malformed bodies, pagination, wire precision (2026-12-25) ──
+
+_LIST_CALLS = [
+    ("spot", False, "fetch_open_orders", (), "orderList"),
+    ("spot", False, "fetch_my_trades", ("BTC/USDT",), "fillList"),
+    ("linear", False, "fetch_open_orders", (), "entrustedList"),
+    ("linear", False, "fetch_my_trades", ("BTC/USDT:USDT",), "fillList"),
+    ("spot", True, "fetch_open_orders", (), "list"),
+    ("spot", True, "fetch_my_trades", ("BTC/USDT",), "list"),
+    ("linear", True, "fetch_open_orders", (), "list"),
+    ("linear", True, "fetch_my_trades", ("BTC/USDT:USDT",), "list"),
+    ("linear", True, "fetch_positions", (), "list"),
+]
+
+
+def _serve(ex: Bitget, *bodies: object) -> list[httpx.Request]:
+    """Answer in order from ``bodies`` (the last one repeats); dict -> JSON, str -> HTTP 200 text."""
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = bodies[min(len(seen), len(bodies) - 1)]
+        seen.append(request)
+        assert len(seen) <= 50, "runaway request loop"
+        return httpx.Response(200, text=body) if isinstance(body, str) else httpx.Response(200, json=body)
+
+    ex._http.set_transport_factory(lambda: httpx.MockTransport(handle))
+    return seen
+
+
+def _ok(data: object) -> dict[str, object]:
+    return {"code": "00000", "msg": "success", "requestTime": 1, "data": data}
+
+
+@pytest.fixture
+def make_bitget():
+    def make(market_type: str = "spot", uta: bool = False) -> Bitget:
+        key = f"null-test-{'uta' if uta else 'classic'}"
+        if uta:
+            bitget_module._UTA_KEYS.add(key)
+        return Bitget(api_key=key, secret=SECRET, passphrase="p", market_type=market_type)  # type: ignore[arg-type]
+
+    yield make
+    bitget_module._UTA_KEYS.discard("null-test-uta")
+
+
+@pytest.mark.parametrize("market_type,uta,method,args,key", _LIST_CALLS)
+@pytest.mark.parametrize("shape", ["data_null", "key_null", "key_missing", "key_empty"])
+async def test_null_list_is_empty_after_one_request(make_bitget, market_type, uta, method, args, key, shape) -> None:
+    """The production stall: an account with nothing to list answers ``list: null``."""
+    data = {"data_null": None, "key_null": {key: None, "cursor": None}, "key_missing": {}, "key_empty": {key: []}}
+    ex = make_bitget(market_type, uta)
+    seen = _serve(ex, _ok(data[shape]))
+    assert await getattr(ex, method)(*args) == []
+    assert len(seen) == 1
+    assert ("/api/v3/" in seen[0].url.path) is uta
+    await ex.close()
+
+
+@pytest.mark.parametrize("market_type,uta", [("spot", False), ("linear", False), ("spot", True)])
+async def test_null_balance_and_positions_do_not_crash(make_bitget, market_type, uta) -> None:
+    ex = make_bitget(market_type, uta)
+    _serve(ex, _ok(None))
+    balance = await ex.fetch_balance()
+    assert balance.assets == [] and balance.raw["data"] is None
+    if market_type == "linear":
+        assert await ex.fetch_positions() == []
+    await ex.close()
+
+
+async def test_uta_null_assets_is_empty(make_bitget) -> None:
+    ex = make_bitget("spot", True)
+    _serve(ex, _ok({"assets": None}))
+    assert (await ex.fetch_balance()).assets == []
+    await ex.close()
+
+
+@pytest.mark.parametrize("market_type,uta,method,args,key", _LIST_CALLS)
+@pytest.mark.parametrize("bad", ["html", "empty_text", "no_code", "json_list", "wrong_type", "null_row"])
+async def test_unreadable_body_never_reads_as_empty(make_bitget, market_type, uta, method, args, key, bad) -> None:
+    """ "No open orders" must come from Bitget, not from a proxy's HTTP 200 page."""
+    bodies = {
+        "html": "<html>maintenance</html>",
+        "empty_text": "",
+        "no_code": {"data": {key: []}},
+        "json_list": "[]",
+        "wrong_type": _ok({key: "oops"}),
+        "null_row": _ok({key: [None]}),
+    }
+    ex = make_bitget(market_type, uta)
+    _serve(ex, bodies[bad])
+    with pytest.raises(ExchangeError):
+        await getattr(ex, method)(*args)
+    await ex.close()
+
+
+@pytest.mark.parametrize(
+    "market_type,uta,key", [("spot", False, "orderList"), ("linear", False, "entrustedList"), ("spot", True, "list")]
+)
+async def test_rows_still_parse_and_null_fields_do_not_crash(make_bitget, market_type, uta, key) -> None:
+    row = {"symbol": "BTCUSDT", "orderId": "7", "side": "buy", "orderType": "limit", "size": "0.01", "price": "1"}
+    row["qty"] = row["size"]  # the v3 name
+    nulls = {"symbol": "BTCUSDT", "orderId": "8", "side": None, "orderType": None, "size": None, "status": None}
+    ex = make_bitget(market_type, uta)
+    _serve(ex, _ok({key: [row, nulls]}))
+    orders = await ex.fetch_open_orders()
+    assert [o.id for o in orders] == ["7", "8"]
+    assert orders[0].amount == 0.01 and orders[1].amount == 0
+    await ex.close()
+
+
+@pytest.mark.parametrize("method", ["fetch_ticker", "fetch_order_book"])
+@pytest.mark.parametrize("data", [None, []])
+async def test_missing_quote_raises_exchange_error(make_bitget, method, data) -> None:
+    ex = make_bitget()
+    _serve(ex, _ok(data))
+    with pytest.raises(ExchangeError):
+        await getattr(ex, method)("BTC/USDT")
+    await ex.close()
+
+
+@pytest.mark.parametrize("market_type,symbol", [("spot", "BTC/USDT"), ("linear", "BTC/USDT:USDT")])
+@pytest.mark.parametrize("body", [_ok(None), _ok([]), _ok({}), _ok({"orderId": None}), "<html></html>"])
+async def test_order_without_acknowledgement_is_unknown_and_sent_once(make_bitget, market_type, symbol, body) -> None:
+    """No order id is neither success nor rejection: code-less ExchangeError, no resend."""
+    ex = make_bitget(market_type)
+    seen = _serve(ex, body)
+    with pytest.raises(ExchangeError, match="outcome unknown") as e:
+        await ex.create_order(symbol, "buy", "limit", 0.01, 50000, client_order_id="mine")
+    assert e.value.code is None
+    assert len(seen) == 1
+    await ex.close()
+
+
+@pytest.mark.parametrize("body", [_ok(None), _ok({"orderId": ""}), "<html></html>"])
+async def test_uta_order_without_acknowledgement_is_looked_up_not_resent(make_bitget, body) -> None:
+    ex = make_bitget("spot", True)
+    seen = _serve(ex, body, _ok({"orderId": "77", "clientOid": "mine"}))
+    order = await ex.create_order("BTC/USDT", "buy", "limit", 0.01, 50000, client_order_id="mine")
+    assert order.id == "77" and order.client_order_id == "mine"
+    assert [r.method for r in seen] == ["POST", "GET"]
+    assert seen[1].url.params["clientOid"] == "mine"
+    await ex.close()
+
+
+@pytest.mark.parametrize("uta", [False, True])
+async def test_cancel_without_acknowledgement_raises(make_bitget, uta) -> None:
+    ex = make_bitget("spot", uta)
+    _serve(ex, _ok(None))
+    with pytest.raises(ExchangeError, match="outcome unknown"):
+        await ex.cancel_order("7", "BTC/USDT")
+    await ex.close()
+
+
+def _tpsl_page(start: int, count: int, end_id: str | None) -> dict[str, object]:
+    rows = [
+        {"orderId": str(start + i), "planType": "loss_plan", "triggerPrice": "9", "size": "1"} for i in range(count)
+    ]
+    return _ok({"entrustedList": rows, "endId": end_id})
+
+
+async def test_tpsl_pagination_ends_on_a_null_page(make_bitget) -> None:
+    ex = make_bitget("linear")
+    seen = _serve(ex, _tpsl_page(0, 100, "99"), _ok({"entrustedList": None, "endId": None}))
+    assert len(await ex.attached_algo_orders("BTC/USDT:USDT")) == 100
+    assert len(seen) == 2 and seen[1].url.params["idLessThan"] == "99"
+    await ex.close()
+
+
+async def test_tpsl_null_first_page_is_empty_but_null_data_is_malformed(make_bitget) -> None:
+    ex = make_bitget("linear")
+    _serve(ex, _ok({"entrustedList": None}), _ok(None))
+    assert await ex.attached_algo_orders("BTC/USDT:USDT") == []
+    with pytest.raises(ExchangeError, match="malformed TPSL"):
+        await ex.attached_algo_orders("BTC/USDT:USDT")
+    await ex.close()
+
+
+@pytest.mark.parametrize("cursors", [["a", "a"], ["a", "b", "c", "d"], [None], ["a", None]])
+async def test_tpsl_pagination_cannot_loop_forever(make_bitget, cursors) -> None:
+    """Same cursor again, a new cursor over the same rows, or no cursor on a full page."""
+    ex = make_bitget("linear")
+    seen = _serve(ex, *[_tpsl_page(0, 100, c) for c in cursors])
+    with pytest.raises(ExchangeError, match="incomplete TPSL pagination"):
+        await ex.attached_algo_orders("BTC/USDT:USDT")
+    assert len(seen) <= 2
+    await ex.close()
+
+
+async def test_tpsl_pagination_stress_reads_every_row_once(make_bitget) -> None:
+    ex = make_bitget("linear")
+    pages = [_tpsl_page(n * 100, 100, f"c{n}") for n in range(20)]
+    seen = _serve(ex, *pages, _tpsl_page(2000, 1, "end"))
+    rows = await ex.attached_algo_orders("BTC/USDT:USDT")
+    assert len({r["algo_id"] for r in rows}) == len(rows) == 2001 and len(seen) == 21
+    await ex.close()
+
+
+async def test_cancel_algo_accepts_null_failure_list(make_bitget) -> None:
+    ex = make_bitget("linear")
+    _serve(ex, _tpsl_page(1, 1, None), _ok({"successList": [{"orderId": "1"}], "failureList": None}))
+    assert (await ex.cancel_algo_orders("BTC/USDT:USDT", ["1"]))[0]["status"] == "cancelled"
+    await ex.close()
+
+
+@pytest.mark.parametrize("market_type,symbol", [("spot", "BTC/USDT"), ("linear", "BTC/USDT:USDT")])
+async def test_candle_walk_stops_on_null_data_and_on_a_stuck_page(make_bitget, market_type, symbol) -> None:
+    ex = make_bitget(market_type)
+    seen = _serve(ex, _ok(None))
+    assert await ex.fetch_candles(symbol, "1d", since=0) == []
+    assert len(seen) <= 2
+    stuck = [[str(86_400_000 * d), "1", "1", "1", "1", "1", "1"] for d in range(10, 20)]
+    seen = _serve(ex, _ok(stuck))
+    assert len(await ex.fetch_candles(symbol, "1d", since=0)) == 10
+    assert len(seen) == 2
+    await ex.close()
+
+
+@pytest.mark.parametrize(
+    "value,wire",
+    [
+        (0.00001, "0.00001"),
+        (1.234e-05, "0.00001234"),
+        (1e-08, "0.00000001"),
+        (0.0001, "0.0001"),
+        (0.1 + 0.2, "0.30000000000000004"),  # never rounded here: that is the caller's decision
+        (0.01, "0.01"),
+        (10.0, "10.0"),
+        (3, "3"),
+        (1e16, "10000000000000000"),
+    ],
+)
+@pytest.mark.parametrize(
+    "market_type,uta,symbol,field",
+    [
+        ("spot", False, "BTC/USDT", "size"),
+        ("linear", False, "BTC/USDT:USDT", "size"),
+        ("spot", True, "BTC/USDT", "qty"),
+    ],
+)
+async def test_order_numbers_have_no_exponent_and_no_rounding(
+    make_bitget, market_type, uta, symbol, field, value, wire
+) -> None:
+    ex = make_bitget(market_type, uta)
+    seen = _serve(ex, _ok({"orderId": "1"}))
+    await ex.create_order(symbol, "sell", "limit", value, value)
+    body = json_lib.loads(seen[0].content)
+    assert (body[field], body["price"]) == (wire, wire)
+    await ex.close()
+
+
+@pytest.mark.parametrize("uta", [False, True])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+async def test_non_finite_order_numbers_are_refused_before_sending(make_bitget, uta, bad) -> None:
+    ex = make_bitget("spot", uta)
+    seen = _serve(ex, _ok({"orderId": "1"}))
+    with pytest.raises(InvalidOrderError):
+        await ex.create_order("BTC/USDT", "buy", "limit", bad, 1)
+    with pytest.raises(InvalidOrderError):
+        await ex.create_order("BTC/USDT", "buy", "limit", 1, bad)
+    assert seen == []
     await ex.close()

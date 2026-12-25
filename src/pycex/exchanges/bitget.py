@@ -129,6 +129,7 @@ from pycex.exceptions import (
 )
 from pycex.exchanges._attached import ensure as ensure_exits
 from pycex.exchanges._attached import failure_reason, number, pending, plain, protection_market, validate
+from pycex.exchanges._wire import wire_number
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance, BalanceEntry
 from pycex.models.candle import Candle
@@ -245,7 +246,7 @@ def _bitget_margin_mode(mode: str) -> str:
 
 
 def _bitget_num(v: float) -> str:
-    return str(int(v)) if float(v).is_integer() else str(v)
+    return str(int(v)) if float(v).is_integer() else wire_number(v, field="number", exchange="bitget")
 
 
 def _uta_fallback(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -352,23 +353,50 @@ class Bitget(BaseExchange):
                 return make_spot_symbol(native[: -len(quote)], quote)
         raise SymbolNotFoundError(f"cannot resolve native symbol {native!r} for {self.name}")
 
-    def _check(self, data: dict[str, Any]) -> list[Any]:
+    def _check(self, data: Any) -> list[Any]:
         # Bitget wraps success as code "00000"; auth/API errors arrive as HTTP 200 + non-zero code.
-        code = data.get("code", "00000")
+        # No code at all (an HTML page served as HTTP 200) is not an answer, so not "empty" either.
+        if not isinstance(data, dict) or data.get("code") in (None, ""):
+            raise ExchangeError("bitget: response is not a Bitget JSON body; outcome unknown", exchange="bitget")
+        code = str(data["code"])
         if code != "00000":
-            raise _map_error(str(code), data.get("msg", "Unknown error"))
-        result = data.get("data", [])
+            raise _map_error(code, str(data.get("msg") or "Unknown error"))
+        result = data.get("data")
+        if result is None:  # success + ``data: null`` is how Bitget says "none"
+            return []
         return result if isinstance(result, list) else [result]
 
-    def _unwrap(self, data: dict[str, Any], key: str) -> list[Any]:
-        """Unwrap a mix endpoint whose ``data`` is ``{key: [...], ...cursor fields}``
-        rather than a bare list (see module docstring: ``order/fills`` ->
-        ``fillList``, ``order/orders-pending`` -> ``entrustedList``)."""
+    def _first(self, data: Any, what: str) -> dict[str, Any]:
+        """The one object a non-list endpoint must return; its absence is never a default value."""
         result = self._check(data)
-        if result and isinstance(result[0], dict):
-            items = result[0].get(key, [])
-            return items if isinstance(items, list) else []
-        return []
+        if not result or not isinstance(result[0], dict):
+            raise ExchangeError(f"bitget returned no {what}", exchange="bitget")
+        row: dict[str, Any] = result[0]
+        return row
+
+    def _order_ack(self, data: Any) -> dict[str, Any]:
+        row = self._first(data, "order result; outcome unknown, look it up")
+        if not row.get("orderId"):
+            # Not a rejection: the order may be live. Code-less on purpose (see _attached.ensure).
+            raise ExchangeError("bitget returned no order id; outcome unknown, look it up", exchange="bitget")
+        return row
+
+    def _unwrap(self, data: Any, key: str) -> list[dict[str, Any]]:
+        """Rows of a list endpoint, whether ``data`` is ``{key: [...], ...cursor fields}``
+        (``order/fills`` -> ``fillList``, ``order/orders-pending`` -> ``entrustedList``,
+        v3 -> ``list``) or a bare list (v2 spot).
+
+        🚨 An account with nothing to list gets ``{key: null}`` or ``data: null``, not ``[]``;
+        both are "none". Any other shape raises, so a malformed body never reads as "no orders".
+        """
+        self._check(data)
+        payload = data.get("data")
+        rows = payload.get(key) if isinstance(payload, dict) else payload
+        if rows is None:
+            return []
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ExchangeError(f"bitget: malformed {key} response", exchange="bitget")
+        return rows
 
     def _signed_get(self, path: str) -> dict[str, str]:
         return bitget_headers(self._api_key, self._secret, self._passphrase, "GET", path, "", demo=self.sandbox)
@@ -396,7 +424,7 @@ class Bitget(BaseExchange):
             params = self._mix_params(params)
         async with self._rate_limiter.request("query"):
             data = await self._http.get(self._p("ticker"), params=params)
-        return _parse_ticker(symbol, self._check(data)[0])
+        return _parse_ticker(symbol, self._first(data, f"ticker for {symbol}"))
 
     async def fetch_order_book(self, symbol: str, *, limit: int = 20) -> OrderBook:
         native = self.to_native(symbol)
@@ -405,7 +433,7 @@ class Bitget(BaseExchange):
             params = self._mix_params(params)
         async with self._rate_limiter.request("query"):
             data = await self._http.get(self._p("orderbook"), params=params)
-        return _parse_order_book(symbol, self._check(data)[0])
+        return _parse_order_book(symbol, self._first(data, f"order book for {symbol}"))
 
     async def _fetch_candles_page(
         self, native: str, timeframe: str, *, since: int | None, until: int | None, limit: int
@@ -544,7 +572,7 @@ class Bitget(BaseExchange):
                 "productType": self._product_type,
                 "marginMode": wire_margin,
                 "marginCoin": "USDT",
-                "size": str(amount),
+                "size": wire_number(amount, field="size", exchange="bitget"),
                 "side": side.lower(),
                 "orderType": "limit" if order_type.lower() == "limit" else "market",
             }
@@ -553,27 +581,26 @@ class Bitget(BaseExchange):
             if order_type.lower() == "limit":
                 body["force"] = "gtc"
                 if price is not None:
-                    body["price"] = str(price)
+                    body["price"] = wire_number(price, field="price", exchange="bitget")
         else:
             body = {
                 "symbol": native,
                 "side": side.lower(),
                 "orderType": "limit" if order_type.lower() == "limit" else "market",
-                "size": str(amount),
+                "size": wire_number(amount, field="size", exchange="bitget"),
             }
             if order_type.lower() == "limit":
                 body["force"] = "gtc"
                 if price is not None:
-                    body["price"] = str(price)
+                    body["price"] = wire_number(price, field="price", exchange="bitget")
         if client_order_id is not None:
             body["clientOid"] = client_order_id
         body_str = json.dumps(body)
         async with self._rate_limiter.request("order"):
             data = await self._http.post_raw(path, body=body_str, headers=self._signed_post(path, body_str))
-        r = self._check(data)
+        first = self._order_ack(data)
         if attached:
             data = {**data, "attached_exits": pending()}
-        first = r[0] if r else {}
         quote_amount = self.market_type == "spot" and body["orderType"] == "market" and side.lower() == "buy"
         return Order(
             id=first.get("orderId", ""),
@@ -651,15 +678,16 @@ class Bitget(BaseExchange):
         params = self._mix_params({"symbol": self.to_native(symbol), "planType": "profit_loss", "limit": "100"})
         rows: list[dict[str, Any]] = []
         cursors: set[str] = set()
+        seen: set[str] = set()
         while True:
             path = self._path("/api/v2/mix/order/orders-plan-pending", params)
             async with self._rate_limiter.request("query"):
                 data = await self._http.get(path, headers=self._signed_get(path))
             result = self._check(data)
             page = result[0] if result else None
-            if not isinstance(page, dict) or not isinstance(page.get("entrustedList"), list):
+            if not isinstance(page, dict) or "entrustedList" not in page:
                 raise ExchangeError("bitget: malformed TPSL snapshot", exchange=self.name)
-            items = page["entrustedList"]
+            items = self._unwrap(data, "entrustedList")
             for row in items:
                 plan = row.get("planType")
                 if plan not in ("profit_plan", "loss_plan", "pos_profit", "pos_loss"):
@@ -684,9 +712,12 @@ class Bitget(BaseExchange):
             if len(items) < 100:
                 return rows
             cursor = str(page.get("endId") or "")
-            if not cursor or cursor in cursors:
+            ids = {str(row.get("orderId")) for row in items}
+            # A repeated cursor, or a full page of rows already seen, would walk forever.
+            if not cursor or cursor in cursors or ids <= seen:
                 raise ExchangeError("bitget: incomplete TPSL pagination", exchange=self.name)
             cursors.add(cursor)
+            seen |= ids
             params["idLessThan"] = cursor
 
     async def cancel_algo_orders(self, symbol: str, algo_ids: list[str]) -> list[dict[str, Any]]:
@@ -717,9 +748,9 @@ class Bitget(BaseExchange):
                     data = await self._http.post_raw(path, body=body_str, headers=self._signed_post(path, body_str))
                 result = self._check(data)
                 ack = result[0] if result else {}
-                success = any(str(item.get("orderId")) == str(algo_id) for item in ack.get("successList", []))
+                success = any(str(item.get("orderId")) == str(algo_id) for item in ack.get("successList") or [])
                 failure = next(
-                    (item for item in ack.get("failureList", []) if str(item.get("orderId")) == str(algo_id)), None
+                    (item for item in ack.get("failureList") or [] if str(item.get("orderId")) == str(algo_id)), None
                 )
                 results.append(
                     {
@@ -842,9 +873,8 @@ class Bitget(BaseExchange):
         body_str = json.dumps(body)
         async with self._rate_limiter.request("order"):
             data = await self._http.post_raw(path, body=body_str, headers=self._signed_post(path, body_str))
-        r = self._check(data)
-        first = r[0] if r else {}
-        return Order(id=first.get("orderId", order_id), symbol=symbol, side="", type="", amount=0, raw=data)
+        first = self._first(data, "cancel result; outcome unknown, look it up")
+        return Order(id=first.get("orderId") or order_id, symbol=symbol, side="", type="", amount=0, raw=data)
 
     @_uta_fallback("fetch_order")
     async def fetch_order(self, order_id: str | None, symbol: str, *, client_order_id: str | None = None) -> Order:
@@ -875,11 +905,11 @@ class Bitget(BaseExchange):
             async with self._rate_limiter.request("query"):
                 data = await self._http.get(path, headers=self._signed_get(path))
             items = self._unwrap(data, "entrustedList")
-            return [_parse_order_mix(self.from_native(o.get("symbol", "")), o) for o in items]
+            return [_parse_order_mix(self.from_native(str(o.get("symbol") or "")), o) for o in items]
         path = self._path(self._p("openOrders"), {"symbol": native} if native else None)
         async with self._rate_limiter.request("query"):
             data = await self._http.get(path, headers=self._signed_get(path))
-        return [_parse_order(self.from_native(o.get("symbol", "")), o) for o in self._check(data)]
+        return [_parse_order(self.from_native(str(o.get("symbol") or "")), o) for o in self._unwrap(data, "orderList")]
 
     @_uta_fallback("my_trades")
     async def fetch_my_trades(
@@ -907,8 +937,7 @@ class Bitget(BaseExchange):
         path = self._path(self._p("fills"), params)
         async with self._rate_limiter.request("query"):
             data = await self._http.get(path, headers=self._signed_get(path))
-        result = self._check(data)
-        return [_parse_my_trade_spot(symbol, t) for t in result]
+        return [_parse_my_trade_spot(symbol, t) for t in self._unwrap(data, "fillList")]
 
     # ── UTA (v3) ──
 
@@ -938,10 +967,8 @@ class Bitget(BaseExchange):
 
     async def _uta_balance(self) -> Balance:
         data = await self._uta_get("/api/v3/account/assets")
-        result = self._check(data)
-        assets = (result[0] if result else {}).get("assets", []) or []
         entries = []
-        for a in assets:
+        for a in self._unwrap(data, "assets"):
             free = float(a.get("available", 0) or 0)
             locked = float(a.get("locked", 0) or 0)
             if free > 0 or locked > 0:
@@ -952,8 +979,7 @@ class Bitget(BaseExchange):
         if self.market_type != "linear":
             return await BaseExchange.fetch_positions(self, symbols)
         data = await self._uta_get("/api/v3/position/current-position", {"category": "USDT-FUTURES"})
-        result = self._check(data)
-        rows = (result[0] if result else {}).get("list", []) or []
+        rows = self._unwrap(data, "list")
         positions = []
         for p in rows:
             if float(p.get("total", 0) or 0) == 0:
@@ -1023,7 +1049,7 @@ class Bitget(BaseExchange):
         body: dict[str, Any] = {
             "category": self._uta_category,
             "symbol": native,
-            "qty": str(amount),
+            "qty": wire_number(amount, field="qty", exchange="bitget"),
             "side": side.lower(),
             "orderType": "limit" if is_limit else "market",
             "clientOid": oid,
@@ -1035,22 +1061,26 @@ class Bitget(BaseExchange):
         if is_limit:
             body["timeInForce"] = "gtc"
             if price is not None:
-                body["price"] = str(price)
+                body["price"] = wire_number(price, field="price", exchange="bitget")
         try:
             data = await self._uta_post("/api/v3/trade/place-order", body)
-            self._check(data)  # HTTP 200 + non-zero code raises here too
+            first = self._order_ack(data)  # HTTP 200 + non-zero code raises here too
         except (NetworkError, ExchangeError, AuthenticationError) as e:
-            code = str(getattr(e, "code", ""))
-            unknown = isinstance(e, NetworkError) or code in _UTA_UNKNOWN_CODES or (code.isdigit() and int(code) >= 500)
+            code = str(getattr(e, "code", None) or "")
+            unknown = (
+                isinstance(e, NetworkError)
+                or (not code and isinstance(e, ExchangeError))  # 200 without a usable acknowledgement
+                or code in _UTA_UNKNOWN_CODES
+                or (code.isdigit() and int(code) >= 500)
+            )
             if not unknown or isinstance(e, DuplicateOrderError):
                 raise
             # Result unknown: look the order up by clientOid, never resend.
             found = await self._uta_lookup(oid)
             if found is None:
                 raise
-            data = {"code": "00000", "data": {"orderId": found.get("orderId", ""), "clientOid": oid}}
-        r = self._check(data)
-        first = r[0] if r else {}
+            first = {"orderId": found.get("orderId", ""), "clientOid": oid}
+            data = {"code": "00000", "data": first}
         quote_amount = self.market_type == "spot" and body["orderType"] == "market" and side.lower() == "buy"
         return Order(
             id=first.get("orderId") or "",
@@ -1075,9 +1105,8 @@ class Bitget(BaseExchange):
 
     async def _uta_cancel_order(self, order_id: str, symbol: str) -> Order:
         data = await self._uta_post("/api/v3/trade/cancel-order", {"category": self._uta_category, "orderId": order_id})
-        r = self._check(data)
-        first = r[0] if r else {}
-        return Order(id=first.get("orderId", order_id), symbol=symbol, side="", type="", amount=0, raw=data)
+        first = self._first(data, "cancel result; outcome unknown, look it up")
+        return Order(id=first.get("orderId") or order_id, symbol=symbol, side="", type="", amount=0, raw=data)
 
     async def _uta_fetch_order(self, order_id: str | None, symbol: str, *, client_order_id: str | None = None) -> Order:
         if bool(order_id) == bool(client_order_id):
@@ -1094,9 +1123,8 @@ class Bitget(BaseExchange):
         if symbol:
             params["symbol"] = self.to_native(symbol)
         data = await self._uta_get("/api/v3/trade/unfilled-orders", params)
-        result = self._check(data)
-        rows = (result[0] if result else {}).get("list", []) or []
-        return [self._uta_parse_order(self.from_native(o.get("symbol", "")), o) for o in rows]
+        rows = self._unwrap(data, "list")
+        return [self._uta_parse_order(self.from_native(str(o.get("symbol") or "")), o) for o in rows]
 
     async def _uta_my_trades(
         self, symbol: str | None = None, *, since: int | None = None, limit: int | None = None
@@ -1112,8 +1140,7 @@ class Bitget(BaseExchange):
         if limit is not None:
             params["limit"] = str(limit)
         data = await self._uta_get("/api/v3/trade/fills", params)
-        result = self._check(data)
-        rows = (result[0] if result else {}).get("list", []) or []
+        rows = self._unwrap(data, "list")
         out = []
         for t in rows:
             if t.get("symbol") != native:
@@ -1300,8 +1327,8 @@ def _parse_funding(symbol: str, d: dict[str, Any]) -> FundingRate:
 def _parse_my_trade_spot(symbol: str, t: dict[str, Any]) -> MyTrade:
     fee_detail = t.get("feeDetail") or {}
     return MyTrade(
-        id=str(t.get("tradeId", "")),
-        order_id=str(t.get("orderId", "")),
+        id=str(t.get("tradeId") or ""),
+        order_id=str(t.get("orderId") or ""),
         symbol=symbol,
         side=str(t.get("side", "")).lower(),
         price=float(t.get("priceAvg", 0) or 0),
@@ -1317,10 +1344,10 @@ def _parse_my_trade_mix(symbol: str, t: dict[str, Any]) -> MyTrade:
     """mix fills: ``price``/``baseVolume`` (not spot's ``priceAvg``/``size``);
     ``feeDetail`` is a *list* of ``{feeCoin, totalFee}`` here, not a dict."""
     fee_detail = t.get("feeDetail") or []
-    fee0 = fee_detail[0] if isinstance(fee_detail, list) and fee_detail else {}
+    fee0 = (fee_detail[0] if isinstance(fee_detail, list) and fee_detail else None) or {}
     return MyTrade(
-        id=str(t.get("tradeId", "")),
-        order_id=str(t.get("orderId", "")),
+        id=str(t.get("tradeId") or ""),
+        order_id=str(t.get("orderId") or ""),
         symbol=symbol,
         side=str(t.get("side", "")).lower(),
         price=float(t.get("price", 0) or 0),
@@ -1335,19 +1362,21 @@ def _parse_my_trade_mix(symbol: str, t: dict[str, Any]) -> MyTrade:
 def _parse_order(symbol: str, d: dict[str, Any]) -> Order:
     price = float(d.get("price", 0) or 0)
     spot = True
-    quote_amount = spot and d.get("orderType", "").lower() == "market" and d.get("side", "").lower() == "buy"
+    quote_amount = (
+        spot and str(d.get("orderType") or "").lower() == "market" and str(d.get("side") or "").lower() == "buy"
+    )
     requested = Decimal(str(d.get("size") or 0))
     executed = Decimal(str(d.get("baseVolume") or 0))
-    terminal = d.get("status", "").lower() in ("filled", "cancelled")
+    terminal = str(d.get("status") or "").lower() in ("filled", "cancelled")
     remaining = (
         (Decimal(0) if terminal else None if quote_amount else max(Decimal(0), requested - executed)) if spot else None
     )
     cost = Decimal(str(d["quoteVolume"])) if spot and d.get("quoteVolume") not in (None, "") else None
     return Order(
-        id=str(d.get("orderId", "")),
+        id=str(d.get("orderId") or ""),
         symbol=symbol,
-        side=d.get("side", "").lower(),
-        type=d.get("orderType", "").lower(),
+        side=str(d.get("side") or "").lower(),
+        type=str(d.get("orderType") or "").lower(),
         amount=0.0 if quote_amount else float(requested),
         amount_exact=requested if spot and not quote_amount else None,
         amount_quote=requested if quote_amount else None,
@@ -1357,7 +1386,7 @@ def _parse_order(symbol: str, d: dict[str, Any]) -> Order:
         remaining_exact=remaining,
         price=price if price > 0 else None,
         filled=float(d.get("baseVolume", 0) or 0),
-        status=d.get("status", ""),
+        status=str(d.get("status") or ""),
         timestamp=int(d.get("cTime", 0) or 0),
         raw=d,
     )
@@ -1372,13 +1401,13 @@ def _parse_order_mix(symbol: str, d: dict[str, Any]) -> Order:
     price = float(d.get("price", 0) or 0)
     status = d.get("status")
     if status is None:
-        status = d.get("state", "")
+        status = d.get("state") or ""
     return Order(
-        id=str(d.get("orderId", "")),
+        id=str(d.get("orderId") or ""),
         client_order_id=d.get("clientOid") or None,
         symbol=symbol,
-        side=d.get("side", "").lower(),
-        type=d.get("orderType", "").lower(),
+        side=str(d.get("side") or "").lower(),
+        type=str(d.get("orderType") or "").lower(),
         amount=float(d.get("size", 0) or 0),
         price=price if price > 0 else None,
         filled=float(d.get("baseVolume", 0) or 0),
@@ -1424,4 +1453,4 @@ def _error_mapper(status: int, data: dict[str, Any]) -> PyCexError | None:
     code = data.get("code")
     if code is None or code == "00000":
         return None
-    return _map_error(str(code), str(data.get("msg", "Unknown error")))
+    return _map_error(str(code), str(data.get("msg") or "Unknown error"))
