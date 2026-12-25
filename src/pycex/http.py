@@ -5,15 +5,34 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
 from pycex.exceptions import ExchangeError, NetworkError, PyCexError, RateLimitError
+from pycex.redact import (
+    extract_sensitive_values,
+    install_log_redaction,
+    redact_headers,
+    redact_text,
+    redact_url,
+    register_secret_source,
+)
 
 logger = logging.getLogger("pycex")
+install_log_redaction()
+
+
+def _safe_body_preview(text: str, *, extra_secrets: Iterable[str] = (), limit: int = 200) -> str:
+    """Redact and truncate a non-JSON response body for safe inclusion in error messages."""
+    cleaned = redact_text(text, extra_secrets=extra_secrets).strip()
+    if not cleaned:
+        return "(empty body)"
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "..."
+    return cleaned
 
 
 class RateLimiter:
@@ -80,6 +99,8 @@ class HTTPClient:
         default_headers: dict[str, str] | None = None,
         error_mapper: Callable[[int, dict[str, Any]], PyCexError | None] | None = None,
         transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None,
+        exchange: str = "",
+        secret_provider: Callable[[], Iterable[str]] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._default_headers = default_headers or {}
@@ -90,6 +111,84 @@ class HTTPClient:
         self._client_loop: asyncio.AbstractEventLoop | None = None
         self._limiter = RateLimiter(rate)
         self._error_mapper = error_mapper
+        self._exchange = exchange
+        self._secret_provider = secret_provider
+        register_secret_source(self)
+
+    def __repr__(self) -> str:
+        return (
+            f"HTTPClient(base_url={redact_url(self._base_url)!r}, "
+            f"exchange={self._exchange!r}, timeout={self._timeout!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def _redaction_secrets(self) -> tuple[str, ...]:
+        vals: list[str] = []
+        if self._secret_provider is not None:
+            vals.extend(s for s in self._secret_provider() if isinstance(s, str) and s)
+        vals.extend(extract_sensitive_values(headers=self._default_headers))
+        return tuple(vals)
+
+    def _request_secrets(
+        self,
+        *,
+        path: str = "",
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+    ) -> tuple[str, ...]:
+        vals = list(self._redaction_secrets())
+        vals.extend(extract_sensitive_values(headers=headers, params=params))
+        if data is not None:
+            vals.extend(extract_sensitive_values(params=data))
+        if "?" in path:
+            from urllib.parse import parse_qsl
+
+            _, qs = path.split("?", 1)
+            vals.extend(extract_sensitive_values(params=dict(parse_qsl(qs, keep_blank_values=True))))
+        return tuple(vals)
+
+    def _log_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        secrets: Iterable[str] = (),
+    ) -> None:
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        full_url = f"{self._base_url}{path}"
+        if params:
+            sep = "&" if "?" in full_url else "?"
+            full_url = f"{full_url}{sep}{urlencode(params, doseq=True)}"
+        merged_headers = {**self._default_headers, **(headers or {})}
+        logger.debug(
+            "pycex request %s %s headers=%s",
+            method,
+            redact_url(full_url, extra_secrets=secrets),
+            redact_headers(merged_headers, extra_secrets=secrets),
+        )
+
+    def _log_response(self, method: str, path: str, resp: httpx.Response, *, secrets: Iterable[str] = ()) -> None:
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        logger.debug(
+            "pycex response %s %s status=%d bytes=%d",
+            method,
+            redact_url(f"{self._base_url}{path}", extra_secrets=secrets),
+            resp.status_code,
+            len(resp.content),
+        )
+
+    @staticmethod
+    def _sanitize_exception(exc: PyCexError, extra_secrets: Iterable[str]) -> None:
+        if not exc.args:
+            return
+        exc.args = tuple(redact_text(a, extra_secrets=extra_secrets) if isinstance(a, str) else a for a in exc.args)
 
     def _new_client(self) -> httpx.AsyncClient:
         """Build a client — and, with it, a **new transport/pool** for the loop
@@ -159,11 +258,15 @@ class HTTPClient:
     ) -> Any:
         client = await self._bind()
         await self._limiter.acquire()
+        secrets = self._request_secrets(path=path, headers=headers, params=params)
+        self._log_request("GET", path, params=params, headers=headers, secrets=secrets)
         try:
             resp = await client.get(path, params=params, headers=headers)
-            return self._handle_response(resp)
+            self._log_response("GET", path, resp, secrets=secrets)
+            return self._handle_response(resp, extra_secrets=secrets)
         except httpx.HTTPError as e:
-            raise NetworkError(str(e)) from e
+            msg = redact_text(str(e) or type(e).__name__, extra_secrets=secrets)
+            raise NetworkError(msg) from None
 
     async def post(
         self,
@@ -175,22 +278,30 @@ class HTTPClient:
     ) -> Any:
         client = await self._bind()
         await self._limiter.acquire()
+        secrets = self._request_secrets(path=path, headers=headers, params=params, data=data)
+        self._log_request("POST", path, params=params, headers=headers, secrets=secrets)
         try:
             resp = await client.post(path, json=data, headers=headers, params=params)
-            return self._handle_response(resp)
+            self._log_response("POST", path, resp, secrets=secrets)
+            return self._handle_response(resp, extra_secrets=secrets)
         except httpx.HTTPError as e:
-            raise NetworkError(str(e)) from e
+            msg = redact_text(str(e) or type(e).__name__, extra_secrets=secrets)
+            raise NetworkError(msg) from None
 
     async def delete(
         self, path: str, *, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None
     ) -> Any:
         client = await self._bind()
         await self._limiter.acquire()
+        secrets = self._request_secrets(path=path, headers=headers, params=params)
+        self._log_request("DELETE", path, params=params, headers=headers, secrets=secrets)
         try:
             resp = await client.delete(path, params=params, headers=headers)
-            return self._handle_response(resp)
+            self._log_response("DELETE", path, resp, secrets=secrets)
+            return self._handle_response(resp, extra_secrets=secrets)
         except httpx.HTTPError as e:
-            raise NetworkError(str(e)) from e
+            msg = redact_text(str(e) or type(e).__name__, extra_secrets=secrets)
+            raise NetworkError(msg) from None
 
     async def post_raw(self, path: str, *, body: str, headers: dict[str, str] | None = None) -> Any:
         """POST a pre-serialized JSON body verbatim (async only — no sync twin).
@@ -207,11 +318,15 @@ class HTTPClient:
         client = await self._bind()
         await self._limiter.acquire()
         merged_headers = {"Content-Type": "application/json", **(headers or {})}
+        secrets = self._request_secrets(path=path, headers=merged_headers)
+        self._log_request("POST", path, headers=merged_headers, secrets=secrets)
         try:
             resp = await client.post(path, content=body.encode(), headers=merged_headers)
-            return self._handle_response(resp)
+            self._log_response("POST", path, resp, secrets=secrets)
+            return self._handle_response(resp, extra_secrets=secrets)
         except httpx.HTTPError as e:
-            raise NetworkError(str(e)) from e
+            msg = redact_text(str(e) or type(e).__name__, extra_secrets=secrets)
+            raise NetworkError(msg) from None
 
     async def post_form(
         self, path: str, *, data: dict[str, Any] | None = None, headers: dict[str, str] | None = None
@@ -228,32 +343,67 @@ class HTTPClient:
         await self._limiter.acquire()
         body = urlencode(data or {}, doseq=True)
         merged_headers = {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})}
+        secrets = self._request_secrets(path=path, headers=merged_headers, data=data)
+        self._log_request("POST", path, headers=merged_headers, secrets=secrets)
         try:
             resp = await client.post(path, content=body, headers=merged_headers)
-            return self._handle_response(resp)
+            self._log_response("POST", path, resp, secrets=secrets)
+            return self._handle_response(resp, extra_secrets=secrets)
         except httpx.HTTPError as e:
-            raise NetworkError(str(e)) from e
+            msg = redact_text(str(e) or type(e).__name__, extra_secrets=secrets)
+            raise NetworkError(msg) from None
 
-    def _handle_response(self, resp: httpx.Response) -> Any:
-        """Return the parsed JSON body. Shape (dict or list) depends on the endpoint."""
+    def _handle_response(self, resp: httpx.Response, *, extra_secrets: Iterable[str] = ()) -> Any:
+        """Return the parsed JSON body. Shape (dict or list) depends on the endpoint.
+
+        Non-JSON responses (HTML maintenance/WAF pages, empty bodies, truncated JSON)
+        never leak raw ``JSONDecodeError`` or a ``{"raw_text": ...}`` dict to callers:
+        they are converted into an :class:`ExchangeError` (or status-mapped auth error
+        on 401/403) with any echoed secrets redacted.
+        """
         if resp.status_code == 429:
-            raise self._rate_limit_error(resp)
+            raise self._rate_limit_error(resp, extra_secrets=extra_secrets)
+        non_json = False
         try:
             data: Any = resp.json()
         except ValueError:
-            data = {"raw_text": resp.text}
+            non_json = True
+            data = None
         if resp.status_code >= 400:
+            if non_json:
+                if self._error_mapper is not None:
+                    mapped = self._error_mapper(resp.status_code, {})
+                    if mapped is not None:
+                        self._sanitize_exception(mapped, extra_secrets)
+                        raise mapped
+                preview = _safe_body_preview(resp.text, extra_secrets=extra_secrets)
+                label = self._exchange or "exchange"
+                raise ExchangeError(
+                    f"Non-JSON response from {label} (HTTP {resp.status_code}): {preview}",
+                    code=resp.status_code,
+                    exchange=self._exchange,
+                )
             err_dict: dict[str, Any] = data if isinstance(data, dict) else {}
             if self._error_mapper is not None:
                 mapped = self._error_mapper(resp.status_code, err_dict)
                 if mapped is not None:
+                    self._sanitize_exception(mapped, extra_secrets)
                     raise mapped
-            msg = err_dict.get("msg") or err_dict.get("message") or str(data)
+            raw_msg = err_dict.get("msg") or err_dict.get("message") or str(data)
+            msg = redact_text(str(raw_msg), extra_secrets=extra_secrets)
             code = err_dict.get("code") or err_dict.get("ret_code") or resp.status_code
-            raise ExchangeError(msg, code=code)
+            raise ExchangeError(msg, code=code, exchange=self._exchange)
+        if non_json:
+            preview = _safe_body_preview(resp.text, extra_secrets=extra_secrets)
+            label = self._exchange or "exchange"
+            raise ExchangeError(
+                f"Non-JSON response from {label} (HTTP {resp.status_code}): {preview}",
+                code=resp.status_code,
+                exchange=self._exchange,
+            )
         return data
 
-    def _rate_limit_error(self, resp: httpx.Response) -> RateLimitError:
+    def _rate_limit_error(self, resp: httpx.Response, *, extra_secrets: Iterable[str] = ()) -> RateLimitError:
         """HTTP 429 stays a RateLimitError, but keeps what the body says.
 
         The venue code (Binance ``-1003`` = IP request-weight limit / IP ban) and
@@ -271,11 +421,13 @@ class HTTPClient:
         if self._error_mapper is not None and body:
             mapped = self._error_mapper(resp.status_code, body)
             if isinstance(mapped, RateLimitError):
+                self._sanitize_exception(mapped, extra_secrets)
                 err = mapped
         if err is None:
-            msg = body.get("msg") or body.get("message") or "Rate limit exceeded"
+            raw_msg = body.get("msg") or body.get("message") or "Rate limit exceeded"
+            msg = redact_text(str(raw_msg), extra_secrets=extra_secrets)
             code = body.get("code") if body.get("code") not in (None, "") else body.get("ret_code")
-            err = RateLimitError(str(msg), code=code, exchange="")
+            err = RateLimitError(msg, code=code, exchange=self._exchange)
         ra = resp.headers.get("Retry-After")
         err.retry_after = float(ra) if ra and ra.replace(".", "", 1).isdigit() else None
         err.status_code = 429

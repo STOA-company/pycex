@@ -552,3 +552,25 @@ class BaseExchange(ABC):
 
     def __exit__(self, *args: object) -> None:
         self.close_sync()
+
+    def _credential_secrets(self) -> tuple[str, ...]:
+        """Collect configured credential strings for redaction (never logged or returned publicly)."""
+        vals: list[str] = []
+        for attr in ("_api_key", "_secret", "_passphrase", "_private_key"):
+            v = getattr(self, attr, "")
+            if isinstance(v, str) and v:
+                vals.append(v)
+        return tuple(vals)
+
+    def __repr__(self) -> str:
+        has_auth = bool(self._credential_secrets())
+        return (
+            f"{type(self).__name__}("
+            f"name={self.name!r}, "
+            f"market_type={self.market_type!r}, "
+            f"sandbox={self.sandbox!r}, "
+            f"authenticated={has_auth!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()

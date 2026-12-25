@@ -164,6 +164,8 @@ class DigitalX(Korbit):
             timeout=timeout,
             rate=float("inf"),
             error_mapper=_map_error,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
         )
 
     def _sign(self, params: dict[str, Any] | None = None) -> dict[str, Any]:

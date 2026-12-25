@@ -101,6 +101,7 @@ from pycex.models.position import Position
 from pycex.models.ticker import Ticker
 from pycex.models.trade import Trade
 from pycex.ratelimit import ExchangeRateLimiter
+from pycex.redact import redact_text
 from pycex.symbols import MarketType, parse_symbol
 from pycex.symbols import linear as make_linear_symbol
 from pycex.symbols import spot as make_spot_symbol
@@ -195,6 +196,8 @@ class OKX(BaseExchange):
             rate=float("inf"),
             default_headers=broker_headers,
             error_mapper=_error_mapper,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
         )
 
     @property
@@ -230,7 +233,11 @@ class OKX(BaseExchange):
             return f"{base}/{quote}:{quote}"
         return f"{base}/{quote}"
 
-    def _check(self, data: dict[str, Any]) -> list[Any]:
+    def _check(self, data: Any) -> list[Any]:
+        if not isinstance(data, dict) or data.keys() == {"raw_text"}:
+            raw = data.get("raw_text", data) if isinstance(data, dict) else data
+            preview = redact_text(str(raw), extra_secrets=self._credential_secrets()).strip()[:200]
+            raise ExchangeError(f"Non-JSON response from okx: {preview}", exchange="okx")
         code = data.get("code", "0")
         if code != "0":
             raise _map_error(str(code), data.get("msg", "Unknown error"))
@@ -952,7 +959,7 @@ def _validated_client_order_id(value: str) -> str:
     return value
 
 
-def _check_order_response(data: dict[str, Any]) -> dict[str, Any]:
+def _check_order_response(data: Any) -> dict[str, Any]:
     """Return ``data[0]`` of an order/cancel response, raising the **per-item**
     rejection when there is one.
 
@@ -963,6 +970,10 @@ def _check_order_response(data: dict[str, Any]) -> dict[str, Any]:
     ``_check`` does — throws away the only informative field and reports every
     rejection as the meaningless code ``"1"``.
     """
+    if not isinstance(data, dict) or data.keys() == {"raw_text"}:
+        raw = data.get("raw_text", data) if isinstance(data, dict) else data
+        preview = redact_text(str(raw)).strip()[:200]
+        raise ExchangeError(f"Non-JSON response from okx: {preview}", exchange="okx")
     rows = data.get("data") or []
     row: dict[str, Any] = rows[0] if rows else {}
     if row:

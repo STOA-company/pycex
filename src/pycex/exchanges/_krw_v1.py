@@ -46,6 +46,7 @@ from pycex.models.orderbook import OrderBook, OrderBookEntry
 from pycex.models.ticker import Ticker
 from pycex.models.trade import Trade
 from pycex.ratelimit import ExchangeRateLimiter
+from pycex.redact import redact_text
 from pycex.symbols import parse_symbol, spot
 
 if TYPE_CHECKING:
@@ -102,6 +103,9 @@ class KrwV1Mixin:
         (and every private method of both adapters) funnels its response through
         here.
         """
+        if isinstance(data, dict) and data.keys() == {"raw_text"}:
+            preview = redact_text(str(data["raw_text"])).strip()[:200]
+            raise ExchangeError(f"Non-JSON response from {self.name}: {preview}", exchange=self.name)
         if isinstance(data, dict) and "error" in data:
             exc = map_krw_error(
                 200,

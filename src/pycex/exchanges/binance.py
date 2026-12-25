@@ -177,7 +177,13 @@ class Binance(BaseExchange):
         # https://raw.githubusercontent.com/binance/binance-spot-api-docs/master/rest-api.md
         # ExchangeRateLimiter is the sole request gate; keep the legacy HTTP gate inert.
         self._http = HTTPClient(
-            base, timeout=timeout, rate=float("inf"), default_headers=broker_headers, error_mapper=_error_mapper
+            base,
+            timeout=timeout,
+            rate=float("inf"),
+            default_headers=broker_headers,
+            error_mapper=_error_mapper,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
         )
 
     def _p(self, name: str) -> str:

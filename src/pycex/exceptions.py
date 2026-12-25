@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pycex.redact import redact_text
+
 
 class PyCexError(Exception):
     """Base exception for all pycex errors.
@@ -17,6 +19,10 @@ class PyCexError(Exception):
     """
 
     retryable: bool = False
+
+    def __init__(self, *args: object) -> None:
+        safe_args = tuple(redact_text(a) if isinstance(a, str) else a for a in args)
+        super().__init__(*safe_args)
 
 
 class AuthenticationError(PyCexError):

@@ -141,6 +141,7 @@ from pycex.models.position import Position
 from pycex.models.ticker import Ticker
 from pycex.models.trade import Trade
 from pycex.ratelimit import ExchangeRateLimiter
+from pycex.redact import redact_text
 from pycex.symbols import MarketType, parse_symbol
 from pycex.symbols import linear as make_linear_symbol
 from pycex.symbols import spot as make_spot_symbol
@@ -318,6 +319,8 @@ class Bitget(BaseExchange):
             rate=float("inf"),
             default_headers=broker_headers,
             error_mapper=_error_mapper,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
         )
 
     def _p(self, name: str) -> str:
@@ -352,7 +355,11 @@ class Bitget(BaseExchange):
                 return make_spot_symbol(native[: -len(quote)], quote)
         raise SymbolNotFoundError(f"cannot resolve native symbol {native!r} for {self.name}")
 
-    def _check(self, data: dict[str, Any]) -> list[Any]:
+    def _check(self, data: Any) -> list[Any]:
+        if not isinstance(data, dict) or data.keys() == {"raw_text"}:
+            raw = data.get("raw_text", data) if isinstance(data, dict) else data
+            preview = redact_text(str(raw), extra_secrets=self._credential_secrets()).strip()[:200]
+            raise ExchangeError(f"Non-JSON response from bitget: {preview}", exchange="bitget")
         # Bitget wraps success as code "00000"; auth/API errors arrive as HTTP 200 + non-zero code.
         code = data.get("code", "00000")
         if code != "00000":

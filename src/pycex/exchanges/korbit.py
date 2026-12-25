@@ -50,6 +50,7 @@ from pycex.models.orderbook import OrderBook, OrderBookEntry
 from pycex.models.ticker import Ticker
 from pycex.models.trade import Trade
 from pycex.ratelimit import ExchangeRateLimiter
+from pycex.redact import redact_text
 from pycex.symbols import MarketType, parse_symbol
 
 # Canonical timeframe -> Korbit `interval` value. Confirmed verbatim against
@@ -101,7 +102,14 @@ class Korbit(BaseExchange):
         self._markets: dict[str, Market] = {}
         self._rate_limiter = ExchangeRateLimiter(self.name, market_type)
         # ExchangeRateLimiter is the sole admission gate; keep HTTPClient from delaying after signing.
-        self._http = HTTPClient(KORBIT_BASE, timeout=timeout, rate=float("inf"), error_mapper=_map_error)
+        self._http = HTTPClient(
+            KORBIT_BASE,
+            timeout=timeout,
+            rate=float("inf"),
+            error_mapper=_map_error,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
+        )
 
     # ── Symbols ──
 
@@ -378,6 +386,9 @@ def _unwrap(data: Any) -> Any:
         if mapped is not None:
             raise mapped
         raise ExchangeError(err.get("message", "unknown error"), code=status, exchange="korbit")
+    if isinstance(data, dict) and data.keys() == {"raw_text"}:
+        preview = redact_text(str(data["raw_text"])).strip()[:200]
+        raise ExchangeError(f"Non-JSON response from korbit: {preview}", exchange="korbit")
     if isinstance(data, dict) and "data" in data:
         return data["data"]
     return data
