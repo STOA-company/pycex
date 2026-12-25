@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Bitget: `data: null` and `list`/`entrustedList`/`orderList`/`fillList`/`assets: null` (what an account with nothing to
+  list gets, v2 and UTA v3) are read as empty instead of crashing. TPSL paging also stops when a page repeats rows.
+- Bitget and OKX: an HTTP 200 body that is not the venue's JSON (no `code`), and on OKX `data: null`, raises
+  `ExchangeError` with `code=None`. Before, it could read as "no orders", "no balance" or an order with id `""`.
+- Bitget and OKX: `create_order`/`cancel_order` without a result row raise `ExchangeError` (`code=None`, "outcome
+  unknown"). It is **not** a rejection: look the order up by `client_order_id`, never resend. On a UTA key
+  `create_order` does that lookup itself.
+- Bitget and OKX: sizes and prices below `0.0001` are sent as `0.00001`, not `1e-05`. Digits are never rounded.
+  NaN/Infinity raises `InvalidOrderError` before any request.
+- OKX: key refusals raise `AuthenticationError` with `code` and `exchange` set. Newly included: `50110` (IP allowlist),
+  `50120` (function permission), `50123` (coin permission), `50030`, `50035`, `50101`, `50103`-`50107`, `50119`.
+  **Behaviour change:** these were `ExchangeError`, and `AuthenticationError` is not a subclass of it, so
+  `except ExchangeError` no longer catches them.
+- OKX: `50001`/`50013` are `retryable` on every call except `create_order`; `50040`, `50061` and body code `429` are `RateLimitError`. `50004` and `50026`
+  stay non-retryable because an order may have been placed.
+
 ### Changed
 
 - Binance USDS-M futures sandbox host is now `https://demo-fapi.binance.com` (Binance docs, 2026-11-01); the old

@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json as json_lib
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -27,11 +28,13 @@ from pycex.exceptions import (
     AuthenticationError,
     ExchangeError,
     InsufficientBalanceError,
+    InvalidOrderError,
     NotSupportedError,
     OrderNotFoundError,
     RateLimitError,
     SymbolNotFoundError,
 )
+from pycex.exchanges._attached import floor_step
 from pycex.exchanges.okx import (
     OKX,
     _map_error,
@@ -674,3 +677,257 @@ async def test_x_simulated_trading_header_spot_sandbox_same_host(httpx_mock: HTT
     assert req.headers["x-simulated-trading"] == "1"
     assert req.url.host == "www.okx.com"
     await sandboxed.close()
+
+
+# ── non-JSON / null bodies, error classes, wire precision (2026-12-25) ──
+
+_READS = [
+    ("spot", "fetch_balance", ()),
+    ("spot", "fetch_available_balance", ("BTC",)),
+    ("spot", "fetch_open_orders", ()),
+    ("spot", "fetch_my_trades", ()),
+    ("spot", "fetch_order", ("1", "BTC/USDT")),
+    ("spot", "fetch_account_config", ()),
+    ("spot", "fetch_ticker", ("BTC/USDT",)),
+    ("spot", "fetch_order_book", ("BTC/USDT",)),
+    ("spot", "fetch_trades", ("BTC/USDT",)),
+    ("spot", "fetch_candles", ("BTC/USDT",)),
+    ("spot", "fetch_markets", ()),
+    ("linear", "fetch_positions", ()),
+    ("linear", "fetch_open_orders", ()),
+    ("linear", "fetch_funding_rate", ("BTC/USDT:USDT",)),
+    ("linear", "fetch_leverage", ("BTC/USDT:USDT",)),
+    ("linear", "set_leverage", ("BTC/USDT:USDT", 3)),
+]
+_UNREADABLE = {
+    "html": {"text": "<html>maintenance</html>"},
+    "empty": {"text": ""},
+    "json_list": {"json": []},
+    "data_null": {"json": {"code": "0", "msg": "", "data": None}},
+    "data_missing": {"json": {"code": "0", "msg": ""}},
+    "code_missing": {"json": {"data": []}},
+    "code_null": {"json": {"code": None, "data": []}},
+}
+
+
+@pytest.mark.parametrize("market_type,method,args", _READS)
+@pytest.mark.parametrize("shape", list(_UNREADABLE))
+async def test_unreadable_200_never_reads_as_empty(httpx_mock: HTTPXMock, market_type, method, args, shape) -> None:
+    """HTTP 200 that is not an OKX answer: "no orders"/"no balance" would be an invention."""
+    httpx_mock.add_response(status_code=200, **_UNREADABLE[shape])
+    ex = OKX(api_key="k", secret="s", passphrase="p", market_type=market_type)
+    with pytest.raises(ExchangeError, match="incomplete") as e:
+        await getattr(ex, method)(*args)
+    assert e.value.exchange == "okx" and e.value.code is None and e.value.retryable is False
+    assert len(httpx_mock.get_requests()) == 1
+    await ex.close()
+
+
+@pytest.mark.parametrize("shape", [*_UNREADABLE, "data_empty"])
+@pytest.mark.parametrize("call", ["create", "cancel"])
+async def test_order_without_acknowledgement_is_unknown_and_sent_once(httpx_mock: HTTPXMock, call, shape) -> None:
+    """Neither success (an Order with id "") nor a rejection: code-less, and never resent."""
+    body = {"json": {"code": "0", "msg": "", "data": []}} if shape == "data_empty" else _UNREADABLE[shape]
+    httpx_mock.add_response(**body)
+    ex = _spot_with_known_account_level()
+    with pytest.raises(ExchangeError, match="outcome unknown") as e:
+        if call == "create":
+            await ex.create_order("BTC/USDT", "buy", "limit", 0.01, 50000)
+        else:
+            await ex.cancel_order("1", "BTC/USDT")
+    assert e.value.code is None and e.value.retryable is False
+    assert len(httpx_mock.get_requests()) == 1
+    await ex.close()
+
+
+@pytest.mark.parametrize(
+    "code,status", [("50110", 401), ("50120", 200), ("50123", 200), ("50111", 401), ("50105", 401), ("50119", 200)]
+)
+async def test_key_ip_and_coin_refusals_carry_their_code(httpx_mock: HTTPXMock, code: str, status: int) -> None:
+    """IP allowlist / function permission / coin permission need different fixes, so the code must survive."""
+    httpx_mock.add_response(status_code=status, json={"code": code, "msg": "refused", "data": []})
+    ex = OKX(api_key="k", secret="s", passphrase="p")
+    with pytest.raises(AuthenticationError, match="refused") as e:
+        await ex.fetch_balance()
+    assert (e.value.code, e.value.exchange, e.value.retryable) == (code, "okx", False)
+    await ex.close()
+
+
+@pytest.mark.parametrize("code", ["50120", "50123"])
+async def test_permission_refusal_inside_an_order_row(httpx_mock: HTTPXMock, code: str) -> None:
+    httpx_mock.add_response(json={"code": "1", "msg": "", "data": [{"ordId": "", "sCode": code, "sMsg": "no"}]})
+    ex = _spot_with_known_account_level()
+    with pytest.raises(AuthenticationError) as e:
+        await ex.create_order("BTC/USDT", "buy", "limit", 0.01, 50000)
+    assert e.value.code == code
+    await ex.close()
+
+
+@pytest.mark.parametrize(
+    "status,code,cls,retryable",
+    [
+        (503, "50001", ExchangeError, True),
+        (200, "50001", ExchangeError, True),
+        (429, "50013", RateLimitError, True),
+        (429, "50011", RateLimitError, True),
+        (200, "50011", RateLimitError, True),
+        (200, "50040", RateLimitError, True),
+        (200, "50061", RateLimitError, True),
+        (429, "429", RateLimitError, True),
+        (200, "429", RateLimitError, True),
+        (400, "50004", ExchangeError, False),  # timeout: the order may exist
+        (500, "50026", ExchangeError, False),  # system error: same
+        (401, "50102", ExchangeError, False),  # clock skew, not a bad key
+        (200, "51121", ExchangeError, False),  # lot size
+    ],
+)
+async def test_temporary_vs_permanent(httpx_mock: HTTPXMock, status, code, cls, retryable) -> None:
+    httpx_mock.add_response(status_code=status, json={"code": code, "msg": "m", "data": []})
+    ex = OKX(api_key="k", secret="s", passphrase="p")
+    with pytest.raises(cls) as e:
+        await ex.fetch_balance()
+    assert (e.value.code, e.value.retryable) == (code, retryable)
+    assert len(httpx_mock.get_requests()) == 1
+    await ex.close()
+
+
+async def test_http_429_without_json_is_a_rate_limit(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(status_code=429, text="<html>slow down</html>", headers={"Retry-After": "2"})
+    ex = OKX(api_key="k", secret="s", passphrase="p")
+    with pytest.raises(RateLimitError) as e:
+        await ex.fetch_balance()
+    assert e.value.status_code == 429 and e.value.retry_after == 2.0
+    await ex.close()
+
+
+def test_retryable_flag_does_not_leak_to_other_errors() -> None:
+    assert _map_error("50001", "x").retryable is True
+    assert ExchangeError("x").retryable is False and _map_error("51000", "x").retryable is False
+
+
+async def test_null_and_blank_fields_in_real_rows_do_not_crash(httpx_mock: HTTPXMock) -> None:
+    blank = {"ccy": "BTC", "availBal": "", "frozenBal": ""}
+    order = {"instId": "BTC-USDT", "ordId": "1", "accFillSz": "", "cTime": "", "sz": "1"}
+    for data in ([{"details": None}], [{"details": [blank]}], [order]):
+        httpx_mock.add_response(json={"code": "0", "data": data})
+    ex = OKX(api_key="k", secret="s", passphrase="p")
+    assert (await ex.fetch_balance()).assets == []
+    assert (await ex.fetch_balance()).assets == []
+    assert (await ex.fetch_open_orders())[0].filled == 0
+    await ex.close()
+
+
+@pytest.mark.parametrize(
+    "value,wire",
+    [
+        (0.00001, "0.00001"),  # OKX BTC-USDT minSz; str() gives "1e-05"
+        (1.234e-05, "0.00001234"),
+        (1e-08, "0.00000001"),  # BTC-USDT lotSz
+        (0.0001, "0.0001"),
+        (0.1 + 0.2, "0.30000000000000004"),  # never rounded here: that is the caller's decision
+        (0.99999999, "0.99999999"),
+        (10.0, "10.0"),
+        (3, "3"),
+        (1e16, "10000000000000000"),
+    ],
+)
+async def test_order_numbers_have_no_exponent_and_no_rounding(httpx_mock: HTTPXMock, value, wire) -> None:
+    httpx_mock.add_response(json={"code": "0", "data": [{"ordId": "1", "sCode": "0"}]})
+    ex = _spot_with_known_account_level()
+    await ex.create_order("BTC/USDT", "sell", "limit", value, value)
+    body = json_lib.loads(httpx_mock.get_requests()[0].content)
+    assert (body["sz"], body["px"]) == (wire, wire)
+    await ex.close()
+
+
+async def test_attached_trigger_price_has_no_exponent(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json={"code": "0", "data": [{"ordId": "1", "sCode": "0"}]})
+    ex = OKX(api_key="k", secret="s", passphrase="p", market_type="linear")
+    await ex.create_order("PEPE/USDT:USDT", "buy", "market", 1, tp_px=0.0000123, sl_px=0.00001)
+    algo = json_lib.loads(httpx_mock.get_requests()[0].content)["attachAlgoOrds"][0]
+    assert (algo["tpTriggerPx"], algo["slTriggerPx"]) == ("0.0000123", "0.00001")
+    await ex.close()
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+async def test_non_finite_order_numbers_are_refused_before_sending(httpx_mock: HTTPXMock, bad: float) -> None:
+    ex = _spot_with_known_account_level()
+    with pytest.raises(InvalidOrderError):
+        await ex.create_order("BTC/USDT", "buy", "limit", bad, 1)
+    with pytest.raises(InvalidOrderError):
+        await ex.create_order("BTC/USDT", "buy", "limit", 1, bad)
+    assert httpx_mock.get_requests() == []
+    await ex.close()
+
+
+@pytest.mark.parametrize("fixture,market_type", [("markets_spot", "spot"), ("markets_swap", "linear")])
+def test_market_steps_round_down_exactly_at_the_boundary(fixture: str, market_type: str) -> None:
+    """A caller flooring with the parsed step must land on the lot, never one lot above or below it."""
+    row = load_fixture("okx", fixture)["data"][0]
+    market = _parse_market(row, market_type)  # type: ignore[arg-type]
+    for parsed, raw in ((market.amount_step, row["lotSz"]), (market.price_tick, row["tickSz"])):
+        step = Decimal(str(parsed))
+        assert step == Decimal(raw)
+        hair = step / 1000
+        for n in (1, 2, 3, 7, 999, 1000, 123_456_789):
+            assert floor_step(step * n, step) == step * n
+            assert floor_step(step * n - hair, step) == step * (n - 1)
+            assert floor_step(step * n + hair, step) == step * n
+
+
+# ── failure and timing around one order (2026-12-25) ──
+
+
+@pytest.mark.parametrize("status", [200, 503])
+async def test_temporary_error_on_an_order_is_not_marked_retryable(httpx_mock: HTTPXMock, status: int) -> None:
+    """The venue may have booked it before answering "unavailable"; reads keep the flag."""
+    for _ in range(2):
+        httpx_mock.add_response(status_code=status, json={"code": "50001", "msg": "unavailable", "data": []})
+    ex = _spot_with_known_account_level()
+    with pytest.raises(ExchangeError) as order_error:
+        await ex.create_order("BTC/USDT", "buy", "limit", 0.01, 50000, client_order_id="mine")
+    with pytest.raises(ExchangeError) as read_error:
+        await ex.fetch_open_orders()
+    assert (order_error.value.code, order_error.value.retryable) == ("50001", False)
+    assert (read_error.value.code, read_error.value.retryable) == ("50001", True)
+    assert len(httpx_mock.get_requests()) == 2
+    await ex.close()
+
+
+async def test_failed_answer_but_order_is_live_is_found_by_client_id_after_restart(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(text="<html>bad gateway</html>")
+    row = {"instId": "BTC-USDT", "ordId": "9", "clOrdId": "mine", "side": "buy", "sz": "0.01", "state": "live"}
+    httpx_mock.add_response(json={"code": "0", "data": [row]})
+    first = _spot_with_known_account_level()
+    with pytest.raises(ExchangeError, match="outcome unknown"):
+        await first.create_order("BTC/USDT", "buy", "limit", 0.01, 50000, client_order_id="mine")
+    await first.close()
+    restarted = OKX(api_key="k", secret="s", passphrase="p")
+    found = await restarted.fetch_order(None, "BTC/USDT", client_order_id="mine")
+    assert (found.id, found.side) == ("9", "buy")
+    assert [r.method for r in httpx_mock.get_requests()] == ["POST", "GET"]
+    await restarted.close()
+
+
+async def test_read_fails_once_then_succeeds_and_keeps_failing(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(text="<html></html>")
+    httpx_mock.add_response(json={"code": "0", "data": []})
+    for _ in range(3):
+        httpx_mock.add_response(json={"code": "0", "data": None})
+    ex = _spot_with_known_account_level()
+    with pytest.raises(ExchangeError):
+        await ex.fetch_open_orders()
+    assert await ex.fetch_open_orders() == []
+    for _ in range(3):
+        with pytest.raises(ExchangeError):
+            await ex.fetch_open_orders()
+    assert len(httpx_mock.get_requests()) == 5
+    await ex.close()
+
+
+async def test_one_sided_book_with_null(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json={"code": "0", "data": [{"bids": None, "asks": [["2", "1"]], "ts": "1"}]})
+    ex = OKX()
+    book = await ex.fetch_order_book("BTC/USDT")
+    assert book.bids == [] and book.asks[0].price == 2
+    await ex.close()
