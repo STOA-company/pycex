@@ -107,7 +107,14 @@ class Upbit(KrwV1Mixin, BaseExchange):
         self._markets: dict[str, Market] = {}
         self._rate_limiter = ExchangeRateLimiter(self.name, market_type)
         # ExchangeRateLimiter is the sole request gate; keep the legacy HTTP gate inert.
-        self._http = HTTPClient(UPBIT_BASE, timeout=timeout, rate=float("inf"), error_mapper=_map_error)
+        self._http = HTTPClient(
+            UPBIT_BASE,
+            timeout=timeout,
+            rate=float("inf"),
+            error_mapper=_map_error,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
+        )
 
     def _headers(self, params: dict[str, Any] | None = None) -> dict[str, str]:
         return upbit_headers(self._api_key, self._secret, params)

@@ -141,6 +141,7 @@ from pycex.models.position import Position
 from pycex.models.ticker import Ticker
 from pycex.models.trade import Trade
 from pycex.ratelimit import ExchangeRateLimiter
+from pycex.redact import redact_text
 from pycex.symbols import MarketType, parse_symbol
 from pycex.symbols import linear as make_linear_symbol
 from pycex.symbols import spot as make_spot_symbol
@@ -318,6 +319,8 @@ class Bitget(BaseExchange):
             rate=float("inf"),
             default_headers=broker_headers,
             error_mapper=_error_mapper,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
         )
 
     def _p(self, name: str) -> str:
@@ -352,11 +355,21 @@ class Bitget(BaseExchange):
                 return make_spot_symbol(native[: -len(quote)], quote)
         raise SymbolNotFoundError(f"cannot resolve native symbol {native!r} for {self.name}")
 
-    def _check(self, data: dict[str, Any]) -> list[Any]:
+    def _check(self, data: Any) -> list[Any]:
+        if not isinstance(data, dict) or data.keys() == {"raw_text"}:
+            raw = data.get("raw_text", data) if isinstance(data, dict) else data
+            preview = redact_text(str(raw)[:4096], extra_secrets=self._credential_secrets()).strip()[:200]
+            raise ExchangeError(
+                f"Non-JSON response from bitget: {preview}",
+                code=None,
+                exchange="bitget",
+                outcome_unknown=True,
+            )
         # Bitget wraps success as code "00000"; auth/API errors arrive as HTTP 200 + non-zero code.
         code = data.get("code", "00000")
         if code != "00000":
-            raise _map_error(str(code), data.get("msg", "Unknown error"))
+            msg = redact_text(str(data.get("msg", "Unknown error")), extra_secrets=self._credential_secrets())
+            raise _map_error(str(code), msg)
         result = data.get("data", [])
         return result if isinstance(result, list) else [result]
 
@@ -1041,12 +1054,21 @@ class Bitget(BaseExchange):
             self._check(data)  # HTTP 200 + non-zero code raises here too
         except (NetworkError, ExchangeError, AuthenticationError) as e:
             code = str(getattr(e, "code", ""))
-            unknown = isinstance(e, NetworkError) or code in _UTA_UNKNOWN_CODES or (code.isdigit() and int(code) >= 500)
+            unknown = (
+                isinstance(e, NetworkError)
+                or bool(getattr(e, "outcome_unknown", False))
+                or code in _UTA_UNKNOWN_CODES
+                or (code.isdigit() and int(code) >= 500)
+            )
             if not unknown or isinstance(e, DuplicateOrderError):
                 raise
             # Result unknown: look the order up by clientOid, never resend.
             found = await self._uta_lookup(oid)
             if found is None:
+                if hasattr(e, "client_order_id"):
+                    e.client_order_id = oid
+                if oid not in str(e):
+                    e.args = (f"{e} (clientOid={oid})",) if e.args else (f"clientOid={oid}",)
                 raise
             data = {"code": "00000", "data": {"orderId": found.get("orderId", ""), "clientOid": oid}}
         r = self._check(data)

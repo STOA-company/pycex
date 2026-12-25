@@ -79,6 +79,7 @@ from pycex.models.position import Position
 from pycex.models.ticker import Ticker
 from pycex.models.trade import Trade
 from pycex.ratelimit import ExchangeRateLimiter
+from pycex.redact import redact_text
 from pycex.symbols import MarketType, parse_symbol
 from pycex.symbols import linear as make_linear_symbol
 from pycex.symbols import spot as make_spot_symbol
@@ -131,7 +132,13 @@ class Bybit(BaseExchange):
             broker_headers["Referer"] = BYBIT_REFERRAL_CODE
         # ExchangeRateLimiter is the sole admission gate.
         self._http = HTTPClient(
-            base, timeout=timeout, rate=float("inf"), default_headers=broker_headers, error_mapper=_error_mapper
+            base,
+            timeout=timeout,
+            rate=float("inf"),
+            default_headers=broker_headers,
+            error_mapper=_error_mapper,
+            exchange=self.name,
+            secret_provider=self._credential_secrets,
         )
 
     def to_native(self, symbol: str) -> str:
@@ -159,7 +166,11 @@ class Bybit(BaseExchange):
                 return make_spot_symbol(base, quote)
         raise SymbolNotFoundError(f"cannot resolve native symbol {native!r} for {self.name}")
 
-    def _check(self, data: dict[str, Any]) -> dict[str, Any]:
+    def _check(self, data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or data.keys() == {"raw_text"}:
+            raw = data.get("raw_text", data) if isinstance(data, dict) else data
+            preview = redact_text(str(raw), extra_secrets=self._credential_secrets()).strip()[:200]
+            raise ExchangeError(f"Non-JSON response from bybit: {preview}", exchange="bybit")
         ret_code = data.get("retCode", 0)
         if ret_code != 0:
             raise _map_error(str(ret_code), str(data.get("retMsg", "Unknown error")))
