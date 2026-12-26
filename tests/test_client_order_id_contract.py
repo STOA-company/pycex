@@ -33,7 +33,7 @@ def order_payload(cls, *, ack=False):
             "type": "MARKET",
             "origQty": "2",
             "executedQty": "0" if ack else "1.5",
-            "status": "PARTIALLY_FILLED",
+            "status": "NEW" if ack else "PARTIALLY_FILLED",
         }
     if cls is Bitget:
         row = (

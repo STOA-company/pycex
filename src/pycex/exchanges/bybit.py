@@ -524,21 +524,8 @@ class Bybit(BaseExchange):
         elif self.market_type == "linear":
             params["settleCoin"] = "USDT"
             params["limit"] = 50
-        rows: list[dict[str, Any]] = []
-        for _ in range(50):
-            async with self._rate_limiter.request("query", group="private"):
-                full_path, headers = self._signed_get_request("/v5/order/realtime", params)
-                data = await self._http.get(full_path, headers=headers)
-            result = self._check(data)
-            page = _rows_or_empty(result.get("list"), "open-order")
-            if not all(isinstance(o, dict) for o in page):
-                raise ExchangeError("bybit: incomplete open-order snapshot", exchange="bybit")
-            rows.extend(page)
-            cursor = result.get("nextPageCursor")
-            if not cursor:
-                return [_parse_order(self.from_native(str(o.get("symbol") or "")), o, self.market_type) for o in rows]
-            params["cursor"] = cursor
-        raise ExchangeError("bybit: open-order snapshot did not terminate", exchange="bybit")
+        rows = await self._paged_rows("/v5/order/realtime", params, "open-order", allow_null=self.market_type == "spot")
+        return [_parse_order(self.from_native(str(o.get("symbol") or "")), o, self.market_type) for o in rows]
 
     async def fetch_my_trades(
         self, symbol: str | None = None, *, since: int | None = None, limit: int | None = None
@@ -595,24 +582,12 @@ class Bybit(BaseExchange):
             params["symbol"] = self.to_native(symbol)
         else:
             params["settleCoin"] = "USDT"
-        rows: list[dict[str, Any]] = []
-        for _ in range(50):
-            async with self._rate_limiter.request("query", group="private"):
-                full_path, headers = self._signed_get_request("/v5/position/list", params)
-                data = await self._http.get(full_path, headers=headers)
-            result = self._check(data)
-            page = _rows_or_empty(result.get("list"), "position")
-            if not all(isinstance(r, dict) for r in page):
-                raise ExchangeError("bybit: incomplete position snapshot", exchange="bybit")
-            rows.extend(page)
-            cursor = result.get("nextPageCursor")
-            if not cursor:
-                return rows
-            params["cursor"] = cursor
-        raise ExchangeError("bybit: position snapshot did not terminate", exchange="bybit")
+        return await self._paged_rows("/v5/position/list", params, "position")
 
-    async def _paged_rows(self, path: str, params: dict[str, Any], what: str) -> list[dict[str, Any]]:
-        """All pages of a Bybit v5 ``list`` endpoint. A failed/malformed page raises — never "empty"."""
+    async def _paged_rows(
+        self, path: str, params: dict[str, Any], what: str, *, allow_null: bool = False
+    ) -> list[dict[str, Any]]:
+        """Require an explicit array on every page except for nullable spot open orders."""
         params = dict(params)
         rows: list[dict[str, Any]] = []
         for _ in range(50):
@@ -620,8 +595,10 @@ class Bybit(BaseExchange):
                 full_path, headers = self._signed_get_request(path, params)
                 data = await self._http.get(full_path, headers=headers)
             result = self._check(data)
-            page = _rows_or_empty(result.get("list"), what)
-            if not all(isinstance(r, dict) for r in page):
+            page = result.get("list")
+            if allow_null and page is None:
+                page = []
+            if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
                 raise ExchangeError(f"bybit: incomplete {what} snapshot", exchange="bybit")
             rows.extend(page)
             cursor = result.get("nextPageCursor")
@@ -948,8 +925,15 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         and (d.get("marketUnit") or ("quoteCoin" if d.get("side", "").lower() == "buy" else "baseCoin")) == "quoteCoin"
     )
     requested = Decimal(str(d.get("qty") or 0))
-    executed = Decimal(str(d.get("cumExecQty") or 0))
-    terminal = d.get("orderStatus", "").lower() in (
+    status = str(d.get("orderStatus") or "")
+    if status.lower() in ("partiallyfilled", "partiallyfilledcanceled"):
+        qty = number(d.get("cumExecQty"))
+        if qty is None or not 0 < float(qty) < math.inf:
+            raise ExchangeError("bybit: unknown partial fill quantity, look up the order again", exchange="bybit")
+        executed = qty
+    else:
+        executed = Decimal(str(d.get("cumExecQty") or 0))
+    terminal = status.lower() in (
         "filled",
         "cancelled",
         "partiallyfilledcanceled",
@@ -974,8 +958,8 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         remaining=float(remaining) if remaining is not None else None,
         remaining_exact=remaining,
         price=float(d["price"]) if d.get("price") and float(d["price"]) > 0 else None,
-        filled=float(d.get("cumExecQty", 0) or 0),
-        status=str(d.get("orderStatus") or ""),
+        filled=float(executed),
+        status=status,
         timestamp=int(d.get("createdTime", 0) or 0),
         raw=d,
     )

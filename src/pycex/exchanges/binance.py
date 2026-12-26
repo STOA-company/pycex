@@ -782,6 +782,14 @@ def _parse_my_trade(symbol: str, t: dict[str, Any]) -> MyTrade:
 
 
 def _parse_order(symbol: str, d: dict[str, Any]) -> Order:
+    status = str(d.get("status") or "")
+    if status.upper() == "PARTIALLY_FILLED":
+        qty = number(d.get("executedQty"))
+        if qty is None or not 0 < float(qty) < math.inf:
+            raise ExchangeError("binance: unknown partial fill quantity, look up the order again", exchange="binance")
+        filled = float(qty)
+    else:
+        filled = float(d.get("executedQty", 0) or 0)
     return Order(
         id=str(d.get("orderId") or ""),
         client_order_id=d.get("clientOrderId") or None,
@@ -790,8 +798,8 @@ def _parse_order(symbol: str, d: dict[str, Any]) -> Order:
         type=str(d.get("type") or "").lower(),
         amount=float(d.get("origQty", 0) or 0),
         price=float(d["price"]) if d.get("price") and float(d["price"]) > 0 else None,
-        filled=float(d.get("executedQty", 0) or 0),
-        status=str(d.get("status") or ""),
+        filled=filled,
+        status=status,
         timestamp=int(d.get("transactTime", 0) or d.get("time", 0) or d.get("updateTime", 0) or 0),
         raw=d,
     )
