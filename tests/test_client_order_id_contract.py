@@ -33,7 +33,7 @@ def order_payload(cls, *, ack=False):
             "type": "MARKET",
             "origQty": "2",
             "executedQty": "0" if ack else "1.5",
-            "status": "PARTIALLY_FILLED",
+            "status": "NEW" if ack else "PARTIALLY_FILLED",
         }
     if cls is Bitget:
         row = (
@@ -53,7 +53,11 @@ def order_payload(cls, *, ack=False):
         )
         return {"code": "00000", "msg": "success", "data": row}
     if cls is Bybit:
-        row = {"orderId": "42", "orderLinkId": CID} if ack else {"orderId": "42", "orderLinkId": CID, "qty": "2"}
+        row = (
+            {"orderId": "42", "orderLinkId": CID}
+            if ack
+            else {"orderId": "42", "orderLinkId": CID, "qty": "2", "cumExecQty": "0"}
+        )
         return {"retCode": 0, "result": row if ack else {"list": [row]}}
     row = (
         {"ordId": "42", "clOrdId": CID, "sCode": "0", "sMsg": ""}

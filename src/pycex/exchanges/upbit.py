@@ -16,14 +16,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from pycex.auth import upbit_headers
 from pycex.base import BaseExchange
 from pycex.constants import CANDLE_VENUES, UPBIT_BASE
-from pycex.exceptions import InvalidOrderError, NotSupportedError, PyCexError
-from pycex.exchanges._krw_v1 import KrwV1Mixin, _parse_balance, _parse_iso_to_ms, _parse_order, map_krw_error
+from pycex.exceptions import ExchangeError, InvalidOrderError, NotSupportedError, PyCexError
+from pycex.exchanges._krw_v1 import (
+    KrwV1Mixin,
+    _parse_balance,
+    _parse_iso_to_ms,
+    _parse_order,
+    _parse_order_book,
+    map_krw_error,
+)
 from pycex.exchanges._krw_v1 import _parse_candle as _parse_candle
 from pycex.exchanges._krw_v1 import _parse_market as _parse_market
 from pycex.exchanges._krw_v1 import _parse_ticker as _parse_ticker
@@ -32,6 +39,7 @@ from pycex.models.balance import Balance
 from pycex.models.market import Market, select_markets
 from pycex.models.mytrade import MyTrade
 from pycex.models.order import Order
+from pycex.models.orderbook import OrderBook
 from pycex.ratelimit import ExchangeRateLimiter
 from pycex.symbols import MarketType
 
@@ -112,6 +120,29 @@ class Upbit(KrwV1Mixin, BaseExchange):
     def _headers(self, params: dict[str, Any] | None = None) -> dict[str, str]:
         return upbit_headers(self._api_key, self._secret, params)
 
+    def _check(self, data: Any) -> Any:
+        if not isinstance(data, (dict, list)) or (isinstance(data, dict) and data.keys() == {"raw_text"}):
+            raise ExchangeError("upbit: response is not an Upbit JSON body; outcome unknown", exchange="upbit")
+        return super()._check(data)
+
+    async def fetch_order_book(self, symbol: str, *, limit: int = 20) -> OrderBook:
+        native = self.to_native(symbol)
+        async with self._rate_limiter.request("query", group="orderbook"):
+            data = self._check(await self._http.get("/v1/orderbook", params={"markets": native}))
+        if not isinstance(data, list):
+            raise ExchangeError("upbit: malformed order book response", exchange="upbit")
+        if not data:
+            return OrderBook(symbol=symbol, bids=[], asks=[], raw={})
+        row = data[0]
+        if not isinstance(row, dict):
+            raise ExchangeError("upbit: malformed order book entry", exchange="upbit")
+        units = row.get("orderbook_units")
+        if units is None:
+            row = {**row, "orderbook_units": []}
+        elif not isinstance(units, list):
+            raise ExchangeError("upbit: malformed orderbook_units", exchange="upbit")
+        return _parse_order_book(symbol, row, limit)
+
     async def fetch_markets(self, *, symbols: Sequence[str] | None = None) -> list[Market]:
         """Include documented KRW rules without an authenticated request.
 
@@ -148,6 +179,8 @@ class Upbit(KrwV1Mixin, BaseExchange):
     async def fetch_balance(self) -> Balance:
         async with self._rate_limiter.request("query", group="query30"):
             data = self._check(await self._http.get("/v1/accounts", headers=self._headers()))
+        if not isinstance(data, list):
+            raise ExchangeError("upbit: malformed balance response", exchange="upbit")
         return _parse_balance(data)
 
     # ── Trading ──
@@ -184,18 +217,19 @@ class Upbit(KrwV1Mixin, BaseExchange):
             if price is None:
                 raise InvalidOrderError("limit order requires a price", exchange="upbit")
             body["ord_type"] = "limit"
-            body["volume"] = str(amount)
-            body["price"] = str(price)
+            body["volume"] = _wire_number(amount, field="volume", exchange="upbit")
+            body["price"] = _wire_number(price, field="price", exchange="upbit")
         elif upbit_side == "bid":
             body["ord_type"] = "price"
-            body["price"] = str(amount)
+            body["price"] = _wire_number(amount, field="price", exchange="upbit")
         else:
             body["ord_type"] = "market"
-            body["volume"] = str(amount)
+            body["volume"] = _wire_number(amount, field="volume", exchange="upbit")
         if client_order_id is not None:
             body["identifier"] = client_order_id
         async with self._rate_limiter.request("order"):
             data = self._check(await self._http.post("/v1/orders", data=body, headers=self._headers(body)))
+        data = _require_uuid(data, "create_order")
         parsed = _parse_order(symbol, data)
         return parsed.model_copy(
             update={
@@ -213,6 +247,7 @@ class Upbit(KrwV1Mixin, BaseExchange):
         params = {"uuid": order_id}
         async with self._rate_limiter.request("order"):
             data = self._check(await self._http.delete("/v1/order", params=params, headers=self._headers(params)))
+        data = _require_uuid(data, "cancel_order")
         return _parse_upbit_order(symbol, data)
 
     async def fetch_order(self, order_id: str | None, symbol: str, *, client_order_id: str | None = None) -> Order:
@@ -224,6 +259,8 @@ class Upbit(KrwV1Mixin, BaseExchange):
         params = {"identifier": client_order_id} if client_order_id else {"uuid": order_id}
         async with self._rate_limiter.request("query", group="query30"):
             data = self._check(await self._http.get("/v1/order", params=params, headers=self._headers(params)))
+        if not isinstance(data, dict):
+            raise ExchangeError("upbit: malformed order response", exchange="upbit")
         return _parse_upbit_order(symbol, data)
 
     async def fetch_open_orders(self, symbol: str | None = None) -> list[Order]:
@@ -232,7 +269,9 @@ class Upbit(KrwV1Mixin, BaseExchange):
             params["market"] = self.to_native(symbol)
         async with self._rate_limiter.request("query", group="query30"):
             data = self._check(await self._http.get("/v1/orders", params=params, headers=self._headers(params)))
-        return [_parse_upbit_order(self.from_native(o.get("market", "")), o) for o in data]
+        if not isinstance(data, list):
+            raise ExchangeError("upbit: malformed open orders response", exchange="upbit")
+        return [_parse_upbit_order(self.from_native(str(o.get("market") or "")), o) for o in data]
 
     async def fetch_my_trades(
         self, symbol: str | None = None, *, since: int | None = None, limit: int | None = None
@@ -246,14 +285,21 @@ class Upbit(KrwV1Mixin, BaseExchange):
             params["market"] = self.to_native(symbol)
         async with self._rate_limiter.request("query", group="query30"):
             data = self._check(await self._http.get("/v1/orders", params=params, headers=self._headers(params)))
+        if not isinstance(data, list):
+            raise ExchangeError("upbit: malformed orders response", exchange="upbit")
         trades: list[MyTrade] = []
         for order in data:
-            order_symbol = self.from_native(order.get("market", ""))
+            order_symbol = self.from_native(str(order.get("market") or ""))
             quote = order_symbol.split("/")[1]
             order_side = "buy" if order.get("side") == "bid" else "sell"
             created_at = order.get("created_at")
             ts = _parse_iso_to_ms(created_at) if created_at else 0
-            for t in order.get("trades", []):
+            order_trades = order.get("trades")
+            if order_trades is None:
+                order_trades = []
+            elif not isinstance(order_trades, list):
+                raise ExchangeError("upbit: malformed order trades list", exchange="upbit")
+            for t in order_trades:
                 trades.append(
                     MyTrade(
                         id=str(t.get("uuid", "")),
@@ -271,6 +317,33 @@ class Upbit(KrwV1Mixin, BaseExchange):
         if since is not None:
             trades = [t for t in trades if t.timestamp >= since]
         return trades
+
+
+def _wire_number(value: Any, *, field: str, exchange: str = "upbit") -> str:
+    """Format a finite numeric value without exponent notation or rounding."""
+    if isinstance(value, bool):
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    text = str(value)
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        number = Decimal("NaN")
+    if not number.is_finite():
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    return format(number, "f") if "e" in text.lower() else text
+
+
+def _require_uuid(data: Any, what: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ExchangeError(f"upbit: malformed response for {what}; outcome unknown", exchange="upbit")
+    order_id = data.get("uuid")
+    if not order_id or isinstance(order_id, bool) or not str(order_id).strip():
+        raise ExchangeError(f"upbit returned no uuid for {what}; outcome unknown, look it up", exchange="upbit")
+    return data
 
 
 def _parse_upbit_order(symbol: str, data: dict[str, Any]) -> Order:

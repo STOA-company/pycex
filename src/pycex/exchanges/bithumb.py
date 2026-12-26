@@ -40,14 +40,21 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from pycex.auth import bithumb_headers
 from pycex.base import BaseExchange
 from pycex.constants import BITHUMB_BASE, CANDLE_VENUES
-from pycex.exceptions import InvalidOrderError, NotSupportedError, PyCexError
-from pycex.exchanges._krw_v1 import KrwV1Mixin, _parse_balance, _parse_iso_to_ms, _parse_order, map_krw_error
+from pycex.exceptions import ExchangeError, InvalidOrderError, NotSupportedError, PyCexError
+from pycex.exchanges._krw_v1 import (
+    KrwV1Mixin,
+    _parse_balance,
+    _parse_iso_to_ms,
+    _parse_order,
+    _parse_order_book,
+    map_krw_error,
+)
 from pycex.exchanges._krw_v1 import _parse_candle as _parse_candle
 from pycex.exchanges._krw_v1 import _parse_market as _parse_market
 from pycex.exchanges._krw_v1 import _parse_ticker as _parse_ticker
@@ -56,6 +63,7 @@ from pycex.models.balance import Balance
 from pycex.models.market import Market, select_markets
 from pycex.models.mytrade import MyTrade
 from pycex.models.order import Order
+from pycex.models.orderbook import OrderBook
 from pycex.ratelimit import ExchangeRateLimiter
 from pycex.symbols import MarketType
 
@@ -136,6 +144,29 @@ class Bithumb(KrwV1Mixin, BaseExchange):
     def _headers(self, params: dict[str, Any] | None = None) -> dict[str, str]:
         return bithumb_headers(self._api_key, self._secret, params)
 
+    def _check(self, data: Any) -> Any:
+        if not isinstance(data, (dict, list)) or (isinstance(data, dict) and data.keys() == {"raw_text"}):
+            raise ExchangeError("bithumb: response is not a Bithumb JSON body; outcome unknown", exchange="bithumb")
+        return super()._check(data)
+
+    async def fetch_order_book(self, symbol: str, *, limit: int = 20) -> OrderBook:
+        native = self.to_native(symbol)
+        async with self._rate_limiter.request("query", group="orderbook"):
+            data = self._check(await self._http.get("/v1/orderbook", params={"markets": native}))
+        if not isinstance(data, list):
+            raise ExchangeError("bithumb: malformed order book response", exchange="bithumb")
+        if not data:
+            return OrderBook(symbol=symbol, bids=[], asks=[], raw={})
+        row = data[0]
+        if not isinstance(row, dict):
+            raise ExchangeError("bithumb: malformed order book entry", exchange="bithumb")
+        units = row.get("orderbook_units")
+        if units is None:
+            row = {**row, "orderbook_units": []}
+        elif not isinstance(units, list):
+            raise ExchangeError("bithumb: malformed orderbook_units", exchange="bithumb")
+        return _parse_order_book(symbol, row, limit)
+
     def _format_to(self, ms: int) -> str:
         """Bithumb's ``to`` is **naive KST** — see :meth:`KrwV1Mixin._format_to`.
 
@@ -188,6 +219,8 @@ class Bithumb(KrwV1Mixin, BaseExchange):
     async def fetch_balance(self) -> Balance:
         async with self._rate_limiter.request("query"):
             data = self._check(await self._http.get("/v1/accounts", headers=self._headers()))
+        if not isinstance(data, list):
+            raise ExchangeError("bithumb: malformed balance response", exchange="bithumb")
         return _parse_balance(data)
 
     # ── Trading ──
@@ -232,18 +265,19 @@ class Bithumb(KrwV1Mixin, BaseExchange):
             if price is None:
                 raise InvalidOrderError("limit order requires a price", exchange="bithumb")
             body["order_type"] = "limit"
-            body["volume"] = str(amount)
-            body["price"] = str(price)
+            body["volume"] = _wire_number(amount, field="volume", exchange="bithumb")
+            body["price"] = _wire_number(price, field="price", exchange="bithumb")
         elif bithumb_side == "bid":
             body["order_type"] = "price"
-            body["price"] = str(amount)
+            body["price"] = _wire_number(amount, field="price", exchange="bithumb")
         else:
             body["order_type"] = "market"
-            body["volume"] = str(amount)
+            body["volume"] = _wire_number(amount, field="volume", exchange="bithumb")
         if client_order_id is not None:
             body["client_order_id"] = client_order_id
         async with self._rate_limiter.request("order"):
             data = self._check(await self._http.post("/v2/orders", data=body, headers=self._headers(body)))
+        data = _require_order_id(data, "create_order")
         parsed = _parse_bithumb_order(symbol, data)
         return parsed.model_copy(
             update={
@@ -270,6 +304,7 @@ class Bithumb(KrwV1Mixin, BaseExchange):
         params = {"order_id": order_id}
         async with self._rate_limiter.request("order"):
             data = self._check(await self._http.delete("/v2/order", params=params, headers=self._headers(params)))
+        data = _require_order_id(data, "cancel_order")
         order = _parse_bithumb_order(symbol, data)
         return order.model_copy(update={"status": "cancel"})
 
@@ -282,6 +317,8 @@ class Bithumb(KrwV1Mixin, BaseExchange):
         params = {"client_order_id": client_order_id} if client_order_id else {"uuid": order_id}
         async with self._rate_limiter.request("query"):
             data = self._check(await self._http.get("/v1/order", params=params, headers=self._headers(params)))
+        if not isinstance(data, dict):
+            raise ExchangeError("bithumb: malformed order response", exchange="bithumb")
         return _parse_bithumb_order(symbol, data)
 
     async def fetch_open_orders(self, symbol: str | None = None) -> list[Order]:
@@ -290,8 +327,10 @@ class Bithumb(KrwV1Mixin, BaseExchange):
             params["market"] = self.to_native(symbol)
         async with self._rate_limiter.request("query"):
             data = self._check(await self._http.get("/v2/orders/pending", params=params, headers=self._headers(params)))
-        orders = data.get("data", [])
-        return [_parse_bithumb_order(self.from_native(o.get("market", "")), o) for o in orders]
+        if not isinstance(data, dict):
+            raise ExchangeError("bithumb: malformed open orders response", exchange="bithumb")
+        orders = _rows_or_empty(data.get("data"), "open orders")
+        return [_parse_bithumb_order(self.from_native(str(o.get("market") or "")), o) for o in orders]
 
     async def fetch_my_trades(
         self, symbol: str | None = None, *, since: int | None = None, limit: int | None = None
@@ -314,10 +353,12 @@ class Bithumb(KrwV1Mixin, BaseExchange):
             params["market"] = self.to_native(symbol)
         async with self._rate_limiter.request("query"):
             data = self._check(await self._http.get("/v2/orders/history", params=params, headers=self._headers(params)))
+        if not isinstance(data, dict):
+            raise ExchangeError("bithumb: malformed order history response", exchange="bithumb")
         trades: list[MyTrade] = []
-        for order in data.get("data", []):
+        for order in _rows_or_empty(data.get("data"), "order history"):
             order_id = str(order.get("order_id", ""))
-            order_symbol = self.from_native(order.get("market", ""))
+            order_symbol = self.from_native(str(order.get("market") or ""))
             quote = order_symbol.split("/")[1]
             order_side = "buy" if order.get("side") == "bid" else "sell"
             detail_params = {"uuid": order_id}
@@ -325,7 +366,9 @@ class Bithumb(KrwV1Mixin, BaseExchange):
                 detail = self._check(
                     await self._http.get("/v1/order", params=detail_params, headers=self._headers(detail_params))
                 )
-            for t in detail.get("trades", []):
+            if not isinstance(detail, dict):
+                raise ExchangeError("bithumb: malformed order detail response", exchange="bithumb")
+            for t in _rows_or_empty(detail.get("trades"), "order trades"):
                 created_at = t.get("created_at")
                 trades.append(
                     MyTrade(
@@ -347,6 +390,41 @@ class Bithumb(KrwV1Mixin, BaseExchange):
 
 
 # ── Errors ──
+
+
+def _wire_number(value: Any, *, field: str, exchange: str = "bithumb") -> str:
+    """Format a finite numeric value without exponent notation or rounding."""
+    if isinstance(value, bool):
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    text = str(value)
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        number = Decimal("NaN")
+    if not number.is_finite():
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    return format(number, "f") if "e" in text.lower() else text
+
+
+def _rows_or_empty(value: Any, what: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ExchangeError(f"bithumb: malformed {what} list", exchange="bithumb")
+    return value
+
+
+def _require_order_id(data: Any, what: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ExchangeError(f"bithumb: malformed response for {what}; outcome unknown", exchange="bithumb")
+    order_id = data.get("order_id") or data.get("uuid")
+    if not order_id or isinstance(order_id, bool) or not str(order_id).strip():
+        raise ExchangeError(f"bithumb returned no order_id for {what}; outcome unknown, look it up", exchange="bithumb")
+    return data
 
 
 def _map_error(status: int, data: dict[str, Any]) -> PyCexError | None:

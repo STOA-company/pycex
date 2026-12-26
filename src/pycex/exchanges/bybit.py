@@ -48,7 +48,7 @@ import json
 import math
 import re
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode
 
@@ -159,11 +159,17 @@ class Bybit(BaseExchange):
                 return make_spot_symbol(base, quote)
         raise SymbolNotFoundError(f"cannot resolve native symbol {native!r} for {self.name}")
 
-    def _check(self, data: dict[str, Any]) -> dict[str, Any]:
-        ret_code = data.get("retCode", 0)
-        if ret_code != 0:
-            raise _map_error(str(ret_code), str(data.get("retMsg", "Unknown error")))
-        result: dict[str, Any] = data.get("result", data)
+    def _check(self, data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or data.keys() == {"raw_text"} or data.get("retCode") in (None, ""):
+            raise ExchangeError("bybit: response is not a Bybit JSON body; outcome unknown", exchange="bybit")
+        ret_code = data["retCode"]
+        if str(ret_code) != "0":
+            raise _map_error(str(ret_code), str(data.get("retMsg") or "Unknown error"))
+        result = data.get("result")
+        if result is None:
+            return {}
+        if not isinstance(result, dict):
+            raise ExchangeError("bybit: malformed result object in response", exchange="bybit")
         return result
 
     def _auth_get_headers(self, query: str) -> dict[str, str]:
@@ -203,7 +209,10 @@ class Bybit(BaseExchange):
         async with self._rate_limiter.request("query"):
             data = await self._http.get("/v5/market/tickers", params=params)
         result = self._check(data)
-        return _parse_ticker(symbol, result["list"][0], timestamp=int(data.get("time", 0) or 0))
+        rows = _rows_or_empty(result.get("list"), "ticker")
+        if not rows or not isinstance(rows[0], dict):
+            raise ExchangeError(f"bybit returned no ticker for {symbol}", exchange="bybit")
+        return _parse_ticker(symbol, rows[0], timestamp=int(data.get("time", 0) or 0))
 
     async def fetch_order_book(self, symbol: str, *, limit: int = 20) -> OrderBook:
         native = self.to_native(symbol)
@@ -230,7 +239,10 @@ class Bybit(BaseExchange):
             data = await self._http.get("/v5/market/kline", params=params)
         result = self._check(data)
         # Bybit serves kline newest-first; the unified contract is ascending.
-        return sorted((_parse_candle(k) for k in result.get("list", [])), key=lambda c: c.timestamp)
+        return sorted(
+            (_parse_candle(k) for k in _rows_or_empty(result.get("list"), "kline")),
+            key=lambda c: c.timestamp,
+        )
 
     async def fetch_trades(self, symbol: str, *, limit: int = 100) -> list[Trade]:
         native = self.to_native(symbol)
@@ -238,7 +250,7 @@ class Bybit(BaseExchange):
         async with self._rate_limiter.request("query"):
             data = await self._http.get("/v5/market/recent-trade", params=params)
         result = self._check(data)
-        return [_parse_trade(symbol, t) for t in result.get("list", [])]
+        return [_parse_trade(symbol, t) for t in _rows_or_empty(result.get("list"), "recent-trade")]
 
     async def fetch_markets(self, *, symbols: Sequence[str] | None = None) -> list[Market]:
         # PR #8: collect all instrument pages so cached trading rules cover the venue.
@@ -257,7 +269,8 @@ class Bybit(BaseExchange):
                 data = await self._http.get("/v5/market/instruments-info", params=params)
             result = self._check(data)
             page_count += 1
-            markets.extend(m for d in result.get("list", []) if (m := _parse_market(d, self.market_type)) is not None)
+            rows = _rows_or_empty(result.get("list"), "instruments")
+            markets.extend(m for d in rows if (m := _parse_market(d, self.market_type)) is not None)
             next_cursor = str(result.get("nextPageCursor") or "")
             if self._category == "spot" or not next_cursor:
                 break
@@ -314,7 +327,7 @@ class Bybit(BaseExchange):
             "symbol": native,
             "side": "Buy" if side.lower() == "buy" else "Sell",
             "orderType": "Limit" if order_type.lower() == "limit" else "Market",
-            "qty": str(amount),
+            "qty": _wire_number(amount, field="qty", exchange="bybit"),
         }
         # https://bybit-exchange.github.io/docs/v5/order/create-order
         is_spot_market = self.market_type == "spot" and body["orderType"] == "Market"
@@ -325,7 +338,7 @@ class Bybit(BaseExchange):
         if is_spot_market:
             body["marketUnit"] = market_unit or ("quoteCoin" if side.lower() == "buy" else "baseCoin")
         if price is not None:
-            body["price"] = str(price)
+            body["price"] = _wire_number(price, field="price", exchange="bybit")
             body["timeInForce"] = "GTC"
         if reduce_only:
             body["reduceOnly"] = True
@@ -359,9 +372,10 @@ class Bybit(BaseExchange):
                 "/v5/order/create", body=body_str, headers=self._auth_post_headers(body_str)
             )
         result = self._check(data)
+        order_id = _require_order_id(result, "create_order")
         quote_amount = self.market_type == "spot" and body.get("marketUnit") == "quoteCoin"
         return Order(
-            id=result.get("orderId", ""),
+            id=order_id,
             client_order_id=result.get("orderLinkId") or client_order_id or None,
             symbol=symbol,
             side=side.lower(),
@@ -476,7 +490,8 @@ class Bybit(BaseExchange):
                 "/v5/order/cancel", body=body_str, headers=self._auth_post_headers(body_str)
             )
         result = self._check(data)
-        return Order(id=result.get("orderId", order_id), symbol=symbol, side="", type="", amount=0, raw=data)
+        returned_id = _require_order_id(result, "cancel_order")
+        return Order(id=returned_id, symbol=symbol, side="", type="", amount=0, raw=data)
 
     async def fetch_order(self, order_id: str | None, symbol: str, *, client_order_id: str | None = None) -> Order:
         if bool(order_id) == bool(client_order_id):
@@ -509,21 +524,8 @@ class Bybit(BaseExchange):
         elif self.market_type == "linear":
             params["settleCoin"] = "USDT"
             params["limit"] = 50
-        rows: list[dict[str, Any]] = []
-        for _ in range(50):
-            async with self._rate_limiter.request("query", group="private"):
-                full_path, headers = self._signed_get_request("/v5/order/realtime", params)
-                data = await self._http.get(full_path, headers=headers)
-            result = self._check(data)
-            page = result.get("list", []) if isinstance(result, dict) else None
-            if not isinstance(page, list) or not all(isinstance(o, dict) for o in page):
-                raise ExchangeError("bybit: incomplete open-order snapshot", exchange="bybit")
-            rows.extend(page)
-            cursor = result.get("nextPageCursor")
-            if not cursor:
-                return [_parse_order(self.from_native(o.get("symbol", "")), o, self.market_type) for o in rows]
-            params["cursor"] = cursor
-        raise ExchangeError("bybit: open-order snapshot did not terminate", exchange="bybit")
+        rows = await self._paged_rows("/v5/order/realtime", params, "open-order", allow_null=self.market_type == "spot")
+        return [_parse_order(self.from_native(str(o.get("symbol") or "")), o, self.market_type) for o in rows]
 
     async def fetch_my_trades(
         self, symbol: str | None = None, *, since: int | None = None, limit: int | None = None
@@ -538,8 +540,8 @@ class Bybit(BaseExchange):
             data = await self._http.get(full_path, headers=headers)
         result = self._check(data)
         trades = [
-            _parse_my_trade(symbol if symbol is not None else self.from_native(str(t.get("symbol", ""))), t)
-            for t in result.get("list", [])
+            _parse_my_trade(symbol if symbol is not None else self.from_native(str(t.get("symbol") or "")), t)
+            for t in _rows_or_empty(result.get("list"), "my trades")
         ]
         if since is not None:
             trades = [t for t in trades if t.timestamp >= since]
@@ -580,24 +582,12 @@ class Bybit(BaseExchange):
             params["symbol"] = self.to_native(symbol)
         else:
             params["settleCoin"] = "USDT"
-        rows: list[dict[str, Any]] = []
-        for _ in range(50):
-            async with self._rate_limiter.request("query", group="private"):
-                full_path, headers = self._signed_get_request("/v5/position/list", params)
-                data = await self._http.get(full_path, headers=headers)
-            result = self._check(data)
-            page = result.get("list") if isinstance(result, dict) else None
-            if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
-                raise ExchangeError("bybit: incomplete position snapshot", exchange="bybit")
-            rows.extend(page)
-            cursor = result.get("nextPageCursor")
-            if not cursor:
-                return rows
-            params["cursor"] = cursor
-        raise ExchangeError("bybit: position snapshot did not terminate", exchange="bybit")
+        return await self._paged_rows("/v5/position/list", params, "position")
 
-    async def _paged_rows(self, path: str, params: dict[str, Any], what: str) -> list[dict[str, Any]]:
-        """All pages of a Bybit v5 ``list`` endpoint. A failed/malformed page raises — never "empty"."""
+    async def _paged_rows(
+        self, path: str, params: dict[str, Any], what: str, *, allow_null: bool = False
+    ) -> list[dict[str, Any]]:
+        """Require an explicit array on every page except for nullable spot open orders."""
         params = dict(params)
         rows: list[dict[str, Any]] = []
         for _ in range(50):
@@ -605,7 +595,9 @@ class Bybit(BaseExchange):
                 full_path, headers = self._signed_get_request(path, params)
                 data = await self._http.get(full_path, headers=headers)
             result = self._check(data)
-            page = result.get("list") if isinstance(result, dict) else None
+            page = result.get("list")
+            if allow_null and page is None:
+                page = []
             if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
                 raise ExchangeError(f"bybit: incomplete {what} snapshot", exchange="bybit")
             rows.extend(page)
@@ -763,19 +755,55 @@ class Bybit(BaseExchange):
         return result if isinstance(result, dict) else {}
 
 
+# ── Wire guards ──
+
+
+def _wire_number(value: Any, *, field: str, exchange: str = "bybit") -> str:
+    """Format a finite numeric value without exponent notation or rounding."""
+    if isinstance(value, bool):
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    text = str(value)
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        number = Decimal("NaN")
+    if not number.is_finite():
+        raise InvalidOrderError(
+            f"{exchange}: {field} must be a finite number, got {value!r}", code=field, exchange=exchange
+        )
+    return format(number, "f") if "e" in text.lower() else text
+
+
+def _rows_or_empty(value: Any, what: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ExchangeError(f"bybit: malformed {what} list", exchange="bybit")
+    return value
+
+
+def _require_order_id(result: dict[str, Any], what: str) -> str:
+    order_id = result.get("orderId")
+    if not order_id or isinstance(order_id, bool) or not str(order_id).strip():
+        raise ExchangeError(f"bybit returned no orderId for {what}; outcome unknown, look it up", exchange="bybit")
+    return str(order_id)
+
+
 # ── Parsers ──
 
 
 def _parse_ticker(symbol: str, d: dict[str, Any], *, timestamp: int = 0) -> Ticker:
     return Ticker(
         symbol=symbol,
-        last=float(d.get("lastPrice", 0)),
-        bid=float(d.get("bid1Price", 0)),
-        ask=float(d.get("ask1Price", 0)),
-        high=float(d.get("highPrice24h", 0)),
-        low=float(d.get("lowPrice24h", 0)),
-        volume=float(d.get("volume24h", 0)),
-        quote_volume=float(d.get("turnover24h", 0)),
+        last=float(d.get("lastPrice", 0) or 0),
+        bid=float(d.get("bid1Price", 0) or 0),
+        ask=float(d.get("ask1Price", 0) or 0),
+        high=float(d.get("highPrice24h", 0) or 0),
+        low=float(d.get("lowPrice24h", 0) or 0),
+        volume=float(d.get("volume24h", 0) or 0),
+        quote_volume=float(d.get("turnover24h", 0) or 0),
         timestamp=timestamp,
         raw=d,
     )
@@ -784,9 +812,9 @@ def _parse_ticker(symbol: str, d: dict[str, Any], *, timestamp: int = 0) -> Tick
 def _parse_order_book(symbol: str, d: dict[str, Any]) -> OrderBook:
     return OrderBook(
         symbol=symbol,
-        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in d.get("b", [])],
-        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in d.get("a", [])],
-        timestamp=int(d.get("ts", 0)),
+        bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in _rows_or_empty(d.get("b"), "bids")],
+        asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in _rows_or_empty(d.get("a"), "asks")],
+        timestamp=int(d.get("ts", 0) or 0),
         raw=d,
     )
 
@@ -870,8 +898,8 @@ def _float_or_none(value: Any) -> float | None:
 
 def _parse_balance(result: dict[str, Any], raw: dict[str, Any]) -> Balance:
     entries = []
-    for account in result.get("list", []):
-        for coin in account.get("coin", []):
+    for account in _rows_or_empty(result.get("list"), "balance"):
+        for coin in _rows_or_empty(account.get("coin"), "coin"):
             locked = _float_or_none(coin.get("locked")) or 0.0
             # UNIFIED accounts return ``availableToWithdraw`` as an empty string since 2025-01 (Bybit API
             # announcement). Empty/missing = unknown, not an error: fall back to ``walletBalance - locked`` and,
@@ -897,8 +925,19 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         and (d.get("marketUnit") or ("quoteCoin" if d.get("side", "").lower() == "buy" else "baseCoin")) == "quoteCoin"
     )
     requested = Decimal(str(d.get("qty") or 0))
-    executed = Decimal(str(d.get("cumExecQty") or 0))
-    terminal = d.get("orderStatus", "").lower() in (
+    status = str(d.get("orderStatus") or "")
+    partial = status.lower() in ("partiallyfilled", "partiallyfilledcanceled")
+    requires_fill = partial or status.lower() == "filled"
+    executed = number(d.get("cumExecQty"))
+    if (
+        executed is None
+        or executed < 0
+        or (requires_fill and executed == 0)
+        or (executed > 0 and not 0 < float(executed) < math.inf)
+    ):
+        kind = "partial fill" if partial else "fill"
+        raise ExchangeError(f"bybit: unknown {kind} quantity, look up the order again", exchange="bybit")
+    terminal = status.lower() in (
         "filled",
         "cancelled",
         "partiallyfilledcanceled",
@@ -910,11 +949,11 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
     )
     cost = Decimal(str(d["cumExecValue"])) if spot and d.get("cumExecValue") not in (None, "") else None
     return Order(
-        id=d.get("orderId", ""),
+        id=str(d.get("orderId") or ""),
         client_order_id=d.get("orderLinkId") or None,
         symbol=symbol,
-        side=d.get("side", "").lower(),
-        type=d.get("orderType", "").lower(),
+        side=str(d.get("side") or "").lower(),
+        type=str(d.get("orderType") or "").lower(),
         amount=0.0 if quote_amount else float(requested),
         amount_exact=requested if spot and not quote_amount else None,
         amount_quote=requested if quote_amount else None,
@@ -923,9 +962,9 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         remaining=float(remaining) if remaining is not None else None,
         remaining_exact=remaining,
         price=float(d["price"]) if d.get("price") and float(d["price"]) > 0 else None,
-        filled=float(d.get("cumExecQty", 0)),
-        status=d.get("orderStatus", ""),
-        timestamp=int(d.get("createdTime", 0)),
+        filled=float(executed),
+        status=status,
+        timestamp=int(d.get("createdTime", 0) or 0),
         raw=d,
     )
 
