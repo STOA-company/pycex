@@ -926,13 +926,17 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
     )
     requested = Decimal(str(d.get("qty") or 0))
     status = str(d.get("orderStatus") or "")
-    if status.lower() in ("partiallyfilled", "partiallyfilledcanceled"):
-        qty = number(d.get("cumExecQty"))
-        if qty is None or not 0 < float(qty) < math.inf:
-            raise ExchangeError("bybit: unknown partial fill quantity, look up the order again", exchange="bybit")
-        executed = qty
-    else:
-        executed = Decimal(str(d.get("cumExecQty") or 0))
+    partial = status.lower() in ("partiallyfilled", "partiallyfilledcanceled")
+    requires_fill = partial or status.lower() == "filled"
+    executed = number(d.get("cumExecQty"))
+    if (
+        executed is None
+        or executed < 0
+        or (requires_fill and executed == 0)
+        or (executed > 0 and not 0 < float(executed) < math.inf)
+    ):
+        kind = "partial fill" if partial else "fill"
+        raise ExchangeError(f"bybit: unknown {kind} quantity, look up the order again", exchange="bybit")
     terminal = status.lower() in (
         "filled",
         "cancelled",

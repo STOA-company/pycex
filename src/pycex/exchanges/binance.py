@@ -332,7 +332,7 @@ class Binance(BaseExchange):
         async with self._rate_limiter.request("order", weight=1):
             params = self._signed_params(params)
             data = await self._http.post(self._p("order"), params=params, headers=self._auth_headers())
-        order = _parse_order(symbol, _expect_order_ack(data, "create_order"))
+        order = _parse_order(symbol, _expect_order_ack(data, "create_order"), ack=True)
         if attached:
             order.raw = {**order.raw, "attached_exits": pending()}
         return order
@@ -781,15 +781,16 @@ def _parse_my_trade(symbol: str, t: dict[str, Any]) -> MyTrade:
     )
 
 
-def _parse_order(symbol: str, d: dict[str, Any]) -> Order:
+def _parse_order(symbol: str, d: dict[str, Any], *, ack: bool = False) -> Order:
     status = str(d.get("status") or "")
-    if status.upper() == "PARTIALLY_FILLED":
-        qty = number(d.get("executedQty"))
-        if qty is None or not 0 < float(qty) < math.inf:
-            raise ExchangeError("binance: unknown partial fill quantity, look up the order again", exchange="binance")
-        filled = float(qty)
-    else:
-        filled = float(d.get("executedQty", 0) or 0)
+    partial = status.upper() == "PARTIALLY_FILLED"
+    requires_fill = partial or status.upper() == "FILLED"
+    # A create ACK may contain only the order ID. Explicit null is never a quantity.
+    qty = number(d.get("executedQty", 0 if ack and status.upper() in ("", "NEW") else None))
+    if qty is None or qty < 0 or (requires_fill and qty == 0) or (qty > 0 and not 0 < float(qty) < math.inf):
+        kind = "partial fill" if partial else "fill"
+        raise ExchangeError(f"binance: unknown {kind} quantity, look up the order again", exchange="binance")
+    filled = float(qty)
     return Order(
         id=str(d.get("orderId") or ""),
         client_order_id=d.get("clientOrderId") or None,
