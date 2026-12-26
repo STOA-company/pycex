@@ -251,3 +251,60 @@ async def test_sparse_binance_ack(httpx_mock: HTTPXMock) -> None:
     httpx_mock.add_response(method="POST", json={"orderId": 123})
     async with Binance(api_key="k", secret="s") as ex:
         assert (await ex.create_order("BTC/USDT", "buy", "limit", 1, 100)).id == "123"
+
+
+@pytest.mark.parametrize("venue,field", [(Binance, "origQty"), (Bybit, "qty"), (Binance, "price"), (Bybit, "price")])
+@pytest.mark.parametrize("market", ["spot", "linear"])
+@pytest.mark.parametrize("action", ["fetch", "list", "cancel"])
+@pytest.mark.parametrize("bad", [None, "", " ", "bad", "NaN", "Inf", False, "1e-500"])
+async def test_invalid_order_number(
+    venue: type[Binance] | type[Bybit], field: str, market: str, action: str, bad: Any, httpx_mock: HTTPXMock
+) -> None:
+    data = order_response(venue, "NEW" if venue is Binance else "New", "0", listing=action == "list")
+    if venue is Binance:
+        row = data[0] if action == "list" else data
+    else:
+        row = data["result"]["list"][0]
+        if action == "cancel":
+            data["result"] = row
+    row[field] = bad
+    httpx_mock.add_response(json=data)
+    async with venue(api_key="k", secret="s", market_type=market) as ex:
+        with pytest.raises(ExchangeError):
+            if action == "fetch":
+                await ex.fetch_order("123", "BTC/USDT")
+            elif action == "list":
+                await ex.fetch_open_orders("BTC/USDT")
+            else:
+                await ex.cancel_order("123", "BTC/USDT")
+
+
+@pytest.mark.parametrize("venue", [Binance, Bybit])
+async def test_requested_quantity_rechecks(venue: type[Binance] | type[Bybit], httpx_mock: HTTPXMock) -> None:
+    for amount in (None, "1", "", "0"):
+        data = order_response(venue, "NEW" if venue is Binance else "New", "0")
+        row = data if venue is Binance else data["result"]["list"][0]
+        row["origQty" if venue is Binance else "qty"] = amount
+        httpx_mock.add_response(json=data, is_optional=True)
+    async with venue(api_key="k", secret="s") as ex:
+        with pytest.raises(ExchangeError):
+            await ex.fetch_order("123", "BTC/USDT")
+        order = await ex.fetch_order("123", "BTC/USDT")
+        assert (order.amount, order.filled) == (1, 0)
+        results = await asyncio.gather(
+            ex.fetch_order("123", "BTC/USDT"), ex.fetch_order("123", "BTC/USDT"), return_exceptions=True
+        )
+        assert sum(isinstance(r, ExchangeError) for r in results) == 1
+        assert [r.amount for r in results if not isinstance(r, BaseException)] == [0]
+    assert len(httpx_mock.get_requests()) == 4
+
+
+@pytest.mark.parametrize("venue", [Binance, Bybit])
+async def test_missing_requested_quantity(venue: type[Binance] | type[Bybit], httpx_mock: HTTPXMock) -> None:
+    data = order_response(venue, "NEW" if venue is Binance else "New", "0")
+    row = data if venue is Binance else data["result"]["list"][0]
+    del row["origQty" if venue is Binance else "qty"]
+    httpx_mock.add_response(json=data)
+    async with venue(api_key="k", secret="s") as ex:
+        with pytest.raises(ExchangeError):
+            await ex.fetch_order("123", "BTC/USDT")

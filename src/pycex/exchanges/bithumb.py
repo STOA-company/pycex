@@ -58,6 +58,7 @@ from pycex.exchanges._krw_v1 import (
 from pycex.exchanges._krw_v1 import _parse_candle as _parse_candle
 from pycex.exchanges._krw_v1 import _parse_market as _parse_market
 from pycex.exchanges._krw_v1 import _parse_ticker as _parse_ticker
+from pycex.exchanges._response import check_krw_order, check_present, response_number
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance
 from pycex.models.market import Market, select_markets
@@ -221,6 +222,8 @@ class Bithumb(KrwV1Mixin, BaseExchange):
             data = self._check(await self._http.get("/v1/accounts", headers=self._headers()))
         if not isinstance(data, list):
             raise ExchangeError("bithumb: malformed balance response", exchange="bithumb")
+        for row in data:
+            check_present(row, "bithumb", "balance", "locked")
         return _parse_balance(data)
 
     # ── Trading ──
@@ -376,8 +379,8 @@ class Bithumb(KrwV1Mixin, BaseExchange):
                         order_id=order_id,
                         symbol=order_symbol,
                         side=order_side,
-                        price=float(t.get("price", 0) or 0),
-                        amount=float(t.get("volume", 0) or 0),
+                        price=float(response_number(t.get("price", 0), "price", "bithumb")),
+                        amount=float(response_number(t.get("volume", 0), "volume", "bithumb")),
                         fee=0.0,
                         fee_asset=quote,
                         timestamp=_parse_iso_to_ms(created_at) if created_at else 0,
@@ -433,9 +436,9 @@ def _map_error(status: int, data: dict[str, Any]) -> PyCexError | None:
 
 def _parse_bithumb_order(symbol: str, data: dict[str, Any]) -> Order:
     """Shared KRW order parse (v2 field names normalized) plus Bithumb's ``client_order_id`` echo."""
-    return _parse_order(symbol, _normalize_order_fields(data)).model_copy(
-        update={"client_order_id": data.get("client_order_id") or None}
-    )
+    data = _normalize_order_fields(data)
+    check_krw_order(data, "bithumb")
+    return _parse_order(symbol, data).model_copy(update={"client_order_id": data.get("client_order_id") or None})
 
 
 # ── v2 -> v1 field-name normalization ──

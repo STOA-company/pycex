@@ -68,6 +68,7 @@ from pycex.exceptions import (
     SymbolNotFoundError,
 )
 from pycex.exchanges._attached import failure_reason, floor_step, lot_rules, number, plain, protection_market, validate
+from pycex.exchanges._response import check_present, response_number
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance, BalanceEntry
 from pycex.models.candle import Candle
@@ -491,6 +492,7 @@ class Bybit(BaseExchange):
             )
         result = self._check(data)
         returned_id = _require_order_id(result, "cancel_order")
+        check_present(result, "bybit", "qty", "cumExecQty", "price")
         return Order(id=returned_id, symbol=symbol, side="", type="", amount=0, raw=data)
 
     async def fetch_order(self, order_id: str | None, symbol: str, *, client_order_id: str | None = None) -> Order:
@@ -797,13 +799,13 @@ def _require_order_id(result: dict[str, Any], what: str) -> str:
 def _parse_ticker(symbol: str, d: dict[str, Any], *, timestamp: int = 0) -> Ticker:
     return Ticker(
         symbol=symbol,
-        last=float(d.get("lastPrice", 0) or 0),
-        bid=float(d.get("bid1Price", 0) or 0),
-        ask=float(d.get("ask1Price", 0) or 0),
-        high=float(d.get("highPrice24h", 0) or 0),
-        low=float(d.get("lowPrice24h", 0) or 0),
-        volume=float(d.get("volume24h", 0) or 0),
-        quote_volume=float(d.get("turnover24h", 0) or 0),
+        last=float(response_number(d.get("lastPrice", 0), "lastPrice", "bybit")),
+        bid=float(response_number(d.get("bid1Price", 0), "bid1Price", "bybit")),
+        ask=float(response_number(d.get("ask1Price", 0), "ask1Price", "bybit")),
+        high=float(response_number(d.get("highPrice24h", 0), "highPrice24h", "bybit")),
+        low=float(response_number(d.get("lowPrice24h", 0), "lowPrice24h", "bybit")),
+        volume=float(response_number(d.get("volume24h", 0), "volume24h", "bybit")),
+        quote_volume=float(response_number(d.get("turnover24h", 0), "turnover24h", "bybit")),
         timestamp=timestamp,
         raw=d,
     )
@@ -814,7 +816,7 @@ def _parse_order_book(symbol: str, d: dict[str, Any]) -> OrderBook:
         symbol=symbol,
         bids=[OrderBookEntry(price=float(b[0]), amount=float(b[1])) for b in _rows_or_empty(d.get("b"), "bids")],
         asks=[OrderBookEntry(price=float(a[0]), amount=float(a[1])) for a in _rows_or_empty(d.get("a"), "asks")],
-        timestamp=int(d.get("ts", 0) or 0),
+        timestamp=int(d.get("ts", 0)),
         raw=d,
     )
 
@@ -835,8 +837,8 @@ def _parse_trade(symbol: str, t: dict[str, Any]) -> Trade:
         id=t.get("execId", ""),
         symbol=symbol,
         side=t.get("side", "").lower(),
-        price=float(t.get("price", 0)),
-        amount=float(t.get("size", 0)),
+        price=float(response_number(t.get("price", 0), "price", "bybit")),
+        amount=float(response_number(t.get("size", 0), "size", "bybit")),
         timestamp=int(t.get("time", 0)),
     )
 
@@ -889,25 +891,23 @@ def _parse_market(d: dict[str, Any], market_type: MarketType) -> Market | None:
     )
 
 
-def _float_or_none(value: Any) -> float | None:
-    """Empty string / missing / None -> ``None`` ("unknown"); a malformed non-empty value still raises."""
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
-    return float(value)
-
-
 def _parse_balance(result: dict[str, Any], raw: dict[str, Any]) -> Balance:
     entries = []
     for account in _rows_or_empty(result.get("list"), "balance"):
         for coin in _rows_or_empty(account.get("coin"), "coin"):
-            locked = _float_or_none(coin.get("locked")) or 0.0
-            # UNIFIED accounts return ``availableToWithdraw`` as an empty string since 2025-01 (Bybit API
-            # announcement). Empty/missing = unknown, not an error: fall back to ``walletBalance - locked`` and,
-            # when that is unknown too, skip the free part (the row still shows if ``locked`` > 0).
-            free = _float_or_none(coin.get("availableToWithdraw"))
-            if free is None:
-                wallet = _float_or_none(coin.get("walletBalance"))
-                free = None if wallet is None else max(0.0, wallet - locked)
+            # UNIFIED returns an empty availableToWithdraw. Use the wallet when supplied.
+            available = coin.get("availableToWithdraw", "")
+            if available == "" and coin.get("walletBalance") == "" and coin.get("locked") in ("", "0", 0):
+                continue  # Existing all-empty UNIFIED row, no reported funds.
+            locked = float(response_number(coin.get("locked", 0), "locked", "bybit"))
+            wallet = None
+            if "walletBalance" in coin:
+                wallet = response_number(coin["walletBalance"], "walletBalance", "bybit", signed=True)
+            free = None
+            if available != "":
+                free = float(response_number(available, "availableToWithdraw", "bybit", signed=True))
+            elif wallet is not None:
+                free = max(0.0, float(wallet) - locked)
             if free is None:
                 if locked > 0:
                     entries.append(BalanceEntry(asset=coin["coin"], free=0.0, locked=locked))
@@ -924,18 +924,14 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         and d.get("orderType", "").lower() == "market"
         and (d.get("marketUnit") or ("quoteCoin" if d.get("side", "").lower() == "buy" else "baseCoin")) == "quoteCoin"
     )
-    requested = Decimal(str(d.get("qty") or 0))
+    requested = response_number(d.get("qty"), "qty", "bybit")
+    price = float(response_number(d.get("price", 0), "price", "bybit"))
     status = str(d.get("orderStatus") or "")
     partial = status.lower() in ("partiallyfilled", "partiallyfilledcanceled")
     requires_fill = partial or status.lower() == "filled"
-    executed = number(d.get("cumExecQty"))
-    if (
-        executed is None
-        or executed < 0
-        or (requires_fill and executed == 0)
-        or (executed > 0 and not 0 < float(executed) < math.inf)
-    ):
-        kind = "partial fill" if partial else "fill"
+    kind = "partial fill" if partial else "fill"
+    executed = response_number(d.get("cumExecQty"), kind, "bybit")
+    if requires_fill and executed == 0:
         raise ExchangeError(f"bybit: unknown {kind} quantity, look up the order again", exchange="bybit")
     terminal = status.lower() in (
         "filled",
@@ -961,10 +957,10 @@ def _parse_order(symbol: str, d: dict[str, Any], market_type: str = "spot") -> O
         cost=cost,
         remaining=float(remaining) if remaining is not None else None,
         remaining_exact=remaining,
-        price=float(d["price"]) if d.get("price") and float(d["price"]) > 0 else None,
+        price=price or None,
         filled=float(executed),
         status=status,
-        timestamp=int(d.get("createdTime", 0) or 0),
+        timestamp=int(d.get("createdTime", 0)),
         raw=d,
     )
 
@@ -1003,8 +999,8 @@ def _parse_my_trade(symbol: str, t: dict[str, Any]) -> MyTrade:
         order_id=str(t.get("orderId", "")),
         symbol=symbol,
         side=str(t.get("side", "")).lower(),
-        price=float(t.get("execPrice", 0) or 0),
-        amount=float(t.get("execQty", 0) or 0),
+        price=float(response_number(t.get("execPrice", 0), "execPrice", "bybit")),
+        amount=float(response_number(t.get("execQty", 0), "execQty", "bybit")),
         fee=float(t.get("execFee", 0) or 0),
         fee_asset=str(t.get("feeCurrency", "") or ""),
         timestamp=int(t.get("execTime", 0) or 0),

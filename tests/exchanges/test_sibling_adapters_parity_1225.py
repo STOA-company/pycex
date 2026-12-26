@@ -274,7 +274,7 @@ async def test_binance_null_lists_and_order_book(httpx_mock: HTTPXMock) -> None:
 
 
 async def test_bybit_null_lists_and_order_book(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_response(method="GET", json=_bybit_ok({"b": None, "a": None, "ts": None}))
+    httpx_mock.add_response(method="GET", json=_bybit_ok({"b": None, "a": None, "ts": 0}))
     httpx_mock.add_response(method="GET", json=_bybit_ok({"list": None}))
     httpx_mock.add_response(method="GET", json=_bybit_ok({"list": None}))
     httpx_mock.add_response(method="GET", json=_bybit_ok({"list": None}))
@@ -394,3 +394,79 @@ async def test_non_json_and_scalar_http_200_raise_exchange_error(
             await ex.fetch_balance()
         with pytest.raises(ExchangeError):
             await ex.create_order(symbol, "buy", "limit", 0.01, 100.0)
+
+
+@pytest.mark.parametrize("bad", [None, "", "bad", "NaN", False])
+@pytest.mark.parametrize("field", ["volume", "executed_volume", "price"])
+@pytest.mark.parametrize("venue", [Upbit, Bithumb, DigitalX])
+async def test_invalid_spot_order_number(venue: Any, field: str, bad: Any, httpx_mock: HTTPXMock) -> None:
+    if venue is DigitalX:
+        key = {"volume": "qty", "executed_volume": "filledQty", "price": "price"}[field]
+        row = {"orderId": "1", "orderType": "limit", "price": "1", "qty": "1", "filledQty": "0", key: bad}
+        payload = {"success": True, "data": row}
+    elif venue is Upbit:
+        payload = _upbit_order_ack(**{field: bad})
+    else:
+        payload = _bithumb_order_ack(**{field: bad})
+    httpx_mock.add_response(json=payload)
+    async with venue(api_key="k", secret="s") as ex:
+        with pytest.raises(ExchangeError):
+            await ex.fetch_order("1", "BTC/KRW")
+
+
+@pytest.mark.parametrize("bad", [None, "", "bad", "NaN", False])
+@pytest.mark.parametrize(
+    "venue,field",
+    [(Binance, k) for k in ("balance", "availableBalance", "free", "locked")]
+    + [(Bybit, k) for k in ("locked", "walletBalance")]
+    + [(v, k) for v in (Upbit, Bithumb) for k in ("balance", "locked")]
+    + [(DigitalX, k) for k in ("available", "tradeInUse", "withdrawalInUse")],
+)
+async def test_invalid_balance_number(venue: Any, field: str, bad: Any, httpx_mock: HTTPXMock) -> None:
+    market = "spot"
+    payload: Any
+    if venue is Binance:
+        if field in ("free", "locked"):
+            payload = {"balances": [{"asset": "BTC", "free": "1", "locked": "1", field: bad}]}
+        else:
+            market = "linear"
+            payload = [{"asset": "BTC", "balance": "2", "availableBalance": "1", field: bad}]
+    elif venue is Bybit:
+        coin = {"coin": "BTC", "walletBalance": "2", "locked": "1", field: bad}
+        payload = _bybit_ok({"list": [{"coin": [coin]}]})
+    elif venue is DigitalX:
+        row = {"currency": "btc", "available": "1", "tradeInUse": "1", "withdrawalInUse": "1", field: bad}
+        payload = {"success": True, "data": [row]}
+    else:
+        payload = [{"currency": "BTC", "balance": "1", "locked": "1", field: bad}]
+    httpx_mock.add_response(json=payload)
+    kwargs = {"market_type": market} if venue is Binance else {}
+    async with venue(api_key="k", secret="s", **kwargs) as ex:
+        with pytest.raises(ExchangeError):
+            await ex.fetch_balance()
+
+
+@pytest.mark.parametrize("bad", [None, ""])
+@pytest.mark.parametrize(
+    "field", ["lastPrice", "bid1Price", "ask1Price", "highPrice24h", "lowPrice24h", "volume24h", "turnover24h"]
+)
+async def test_bybit_invalid_ticker(field: str, bad: Any, httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json=_bybit_ok({"list": [{field: bad}]}))
+    async with Bybit() as ex:
+        with pytest.raises(ExchangeError):
+            await ex.fetch_ticker("BTC/USDT")
+
+
+@pytest.mark.parametrize("bad", [None, ""])
+async def test_invalid_timestamp(bad: Any, httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json=_bybit_ok({"b": None, "a": None, "ts": bad}))
+    httpx_mock.add_response(json=_bybit_ok({"list": [{"qty": "1", "cumExecQty": "0", "createdTime": bad}]}))
+    httpx_mock.add_response(json={**_binance_order_ack(), "updateTime": bad})
+    async with Bybit(api_key="k", secret="s") as ex:
+        with pytest.raises((TypeError, ValueError)):
+            await ex.fetch_order_book("BTC/USDT")
+        with pytest.raises((TypeError, ValueError)):
+            await ex.fetch_order("1", "BTC/USDT")
+    async with Binance(api_key="k", secret="s") as other:
+        with pytest.raises((TypeError, ValueError)):
+            await other.fetch_order("1", "BTC/USDT")

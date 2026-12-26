@@ -34,6 +34,7 @@ from pycex.exchanges._krw_v1 import (
 from pycex.exchanges._krw_v1 import _parse_candle as _parse_candle
 from pycex.exchanges._krw_v1 import _parse_market as _parse_market
 from pycex.exchanges._krw_v1 import _parse_ticker as _parse_ticker
+from pycex.exchanges._response import check_krw_order, check_present, response_number
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance
 from pycex.models.market import Market, select_markets
@@ -181,6 +182,8 @@ class Upbit(KrwV1Mixin, BaseExchange):
             data = self._check(await self._http.get("/v1/accounts", headers=self._headers()))
         if not isinstance(data, list):
             raise ExchangeError("upbit: malformed balance response", exchange="upbit")
+        for row in data:
+            check_present(row, "upbit", "balance", "locked")
         return _parse_balance(data)
 
     # ── Trading ──
@@ -306,8 +309,8 @@ class Upbit(KrwV1Mixin, BaseExchange):
                         order_id=str(order.get("uuid", "")),
                         symbol=order_symbol,
                         side=order_side,
-                        price=float(t.get("price", 0) or 0),
-                        amount=float(t.get("volume", 0) or 0),
+                        price=float(response_number(t.get("price", 0), "price", "upbit")),
+                        amount=float(response_number(t.get("volume", 0), "volume", "upbit")),
                         fee=0.0,
                         fee_asset=quote,
                         timestamp=ts,
@@ -348,6 +351,7 @@ def _require_uuid(data: Any, what: str) -> dict[str, Any]:
 
 def _parse_upbit_order(symbol: str, data: dict[str, Any]) -> Order:
     """Shared KRW order parse plus Upbit's ``identifier`` echo (orders created after 2024-10-18 carry it)."""
+    check_krw_order(data, "upbit")
     return _parse_order(symbol, data).model_copy(update={"client_order_id": data.get("identifier") or None})
 
 

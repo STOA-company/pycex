@@ -27,6 +27,7 @@ from pycex.exceptions import (
     PyCexError,
     RateLimitError,
 )
+from pycex.exchanges._response import check_present, response_number
 from pycex.exchanges.korbit import _CLIENT_ORDER_ID_RE, Korbit, _parse_order
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance, BalanceEntry
@@ -129,6 +130,9 @@ def _require_order_id(data: Any, what: str) -> dict[str, Any]:
 
 
 def _order(symbol: str, d: dict[str, Any]) -> Order:
+    check_present(d, "digitalx", "filledQty", "price")
+    quote_buy = d.get("side") == "buy" and d.get("orderType") in {"market", "best"}
+    check_present(d, "digitalx", "amt" if quote_buy else "qty")
     return _parse_order(symbol, d)
 
 
@@ -298,8 +302,10 @@ class DigitalX(Korbit):
 
     async def cancel_order(self, order_id: str, symbol: str) -> Order:
         ack = await self._private("DELETE", "/v2/orders", {"symbol": self.to_native(symbol), "orderId": order_id})
-        if isinstance(ack, dict) and "orderId" in ack:
-            _require_order_id(ack, "cancel_order")
+        if isinstance(ack, dict):
+            if "orderId" in ack:
+                _require_order_id(ack, "cancel_order")
+            check_present(ack, "digitalx", "qty", "filledQty", "price")
         # DELETE acknowledges the request, not a completed cancellation.
         return await self.fetch_order(order_id, symbol)
 
@@ -321,6 +327,7 @@ class DigitalX(Korbit):
         data = await self._private("GET", "/v2/balance")
         entries = []
         for d in _rows_or_empty(data, "balance"):
+            check_present(d, "digitalx", "available", "tradeInUse", "withdrawalInUse")
             free = Decimal(d["available"])
             locked = Decimal(d["tradeInUse"]) + Decimal(d["withdrawalInUse"])
             entries.append(
@@ -353,8 +360,8 @@ class DigitalX(Korbit):
                 order_id=str(d["orderId"]),
                 symbol=symbol,
                 side=d["side"],
-                price=float(d["price"]),
-                amount=float(d["qty"]),
+                price=float(response_number(d.get("price"), "price", "digitalx")),
+                amount=float(response_number(d.get("qty"), "qty", "digitalx")),
                 fee=float(d.get("feeQty") or 0),
                 price_exact=Decimal(d["price"]),
                 amount_exact=Decimal(d["qty"]),

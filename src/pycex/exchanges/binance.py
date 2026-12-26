@@ -85,6 +85,7 @@ from pycex.exceptions import (
 )
 from pycex.exchanges._attached import ensure as ensure_exits
 from pycex.exchanges._attached import failure_reason, number, pending, plain, protection_market, validate
+from pycex.exchanges._response import response_number
 from pycex.http import HTTPClient
 from pycex.models.balance import Balance, BalanceEntry
 from pycex.models.candle import Candle
@@ -615,13 +616,13 @@ def _expect_order_ack(data: Any, what: str) -> dict[str, Any]:
 def _parse_ticker(symbol: str, d: dict[str, Any]) -> Ticker:
     return Ticker(
         symbol=symbol,
-        last=float(d.get("lastPrice", 0) or 0),
-        bid=float(d.get("bidPrice", 0) or 0),
-        ask=float(d.get("askPrice", 0) or 0),
-        high=float(d.get("highPrice", 0) or 0),
-        low=float(d.get("lowPrice", 0) or 0),
-        volume=float(d.get("volume", 0) or 0),
-        quote_volume=float(d.get("quoteVolume", 0) or 0),
+        last=float(response_number(d.get("lastPrice", 0), "lastPrice", "binance")),
+        bid=float(response_number(d.get("bidPrice", 0), "bidPrice", "binance")),
+        ask=float(response_number(d.get("askPrice", 0), "askPrice", "binance")),
+        high=float(response_number(d.get("highPrice", 0), "highPrice", "binance")),
+        low=float(response_number(d.get("lowPrice", 0), "lowPrice", "binance")),
+        volume=float(response_number(d.get("volume", 0), "volume", "binance")),
+        quote_volume=float(response_number(d.get("quoteVolume", 0), "quoteVolume", "binance")),
         timestamp=int(d.get("closeTime", 0) or 0),
         raw=d,
     )
@@ -656,8 +657,8 @@ def _parse_trade(symbol: str, t: dict[str, Any]) -> Trade:
         id=str(t["id"]),
         symbol=symbol,
         side="sell" if t.get("isBuyerMaker") else "buy",
-        price=float(t["price"]),
-        amount=float(t["qty"]),
+        price=float(response_number(t.get("price"), "price", "binance")),
+        amount=float(response_number(t.get("qty"), "qty", "binance")),
         timestamp=int(t.get("time", 0)),
     )
 
@@ -705,8 +706,8 @@ def _parse_market(d: dict[str, Any], market_type: MarketType) -> Market:
 def _parse_balance(d: dict[str, Any]) -> Balance:
     entries = []
     for b in _rows_or_empty(d.get("balances"), "balances"):
-        free = float(b["free"])
-        locked = float(b["locked"])
+        free = float(response_number(b.get("free"), "free", "binance", signed=True))
+        locked = float(response_number(b.get("locked"), "locked", "binance", signed=True))
         if free > 0 or locked > 0:
             entries.append(BalanceEntry(asset=b["asset"], free=free, locked=locked))
     return Balance(assets=entries, raw=d)
@@ -720,8 +721,8 @@ def _parse_balance_linear(data: list[dict[str, Any]]) -> Balance:
     """
     entries = []
     for b in data:
-        total = float(b.get("balance", 0) or 0)
-        available = float(b.get("availableBalance", 0) or 0)
+        total = float(response_number(b.get("balance", 0), "balance", "binance", signed=True))
+        available = float(response_number(b.get("availableBalance", 0), "availableBalance", "binance", signed=True))
         if total != 0 or available != 0:
             entries.append(BalanceEntry(asset=str(b.get("asset", "")), free=available, locked=total - available))
     return Balance(assets=entries, raw=data)
@@ -772,8 +773,8 @@ def _parse_my_trade(symbol: str, t: dict[str, Any]) -> MyTrade:
         order_id=str(t.get("orderId", "")),
         symbol=symbol,
         side=side,
-        price=float(t.get("price", 0) or 0),
-        amount=float(t.get("qty", 0) or 0),
+        price=float(response_number(t.get("price", 0), "price", "binance")),
+        amount=float(response_number(t.get("qty", 0), "qty", "binance")),
         fee=float(t.get("commission", 0) or 0),
         fee_asset=str(t.get("commissionAsset", "") or ""),
         timestamp=int(t.get("time", 0) or 0),
@@ -786,22 +787,25 @@ def _parse_order(symbol: str, d: dict[str, Any], *, ack: bool = False) -> Order:
     partial = status.upper() == "PARTIALLY_FILLED"
     requires_fill = partial or status.upper() == "FILLED"
     # A create ACK may contain only the order ID. Explicit null is never a quantity.
-    qty = number(d.get("executedQty", 0 if ack and status.upper() in ("", "NEW") else None))
-    if qty is None or qty < 0 or (requires_fill and qty == 0) or (qty > 0 and not 0 < float(qty) < math.inf):
-        kind = "partial fill" if partial else "fill"
+    kind = "partial fill" if partial else "fill"
+    executed = response_number(
+        d.get("executedQty", 0 if ack and status.upper() in ("", "NEW") else None), kind, "binance"
+    )
+    if requires_fill and executed == 0:
         raise ExchangeError(f"binance: unknown {kind} quantity, look up the order again", exchange="binance")
-    filled = float(qty)
+    requested = response_number(d.get("origQty", 0 if ack else None), "origQty", "binance")
+    price = float(response_number(d.get("price", 0), "price", "binance"))
     return Order(
         id=str(d.get("orderId") or ""),
         client_order_id=d.get("clientOrderId") or None,
         symbol=symbol,
         side=str(d.get("side") or "").lower(),
         type=str(d.get("type") or "").lower(),
-        amount=float(d.get("origQty", 0) or 0),
-        price=float(d["price"]) if d.get("price") and float(d["price"]) > 0 else None,
-        filled=filled,
+        amount=float(requested),
+        price=price or None,
+        filled=float(executed),
         status=status,
-        timestamp=int(d.get("transactTime", 0) or d.get("time", 0) or d.get("updateTime", 0) or 0),
+        timestamp=int(d.get("transactTime", 0) or d.get("time", 0) or d.get("updateTime", 0)),
         raw=d,
     )
 
