@@ -4,6 +4,7 @@ Prevents malformed inputs such as ``side="buy "`` (trailing space) from falling 
 an ``if side == "buy" else "ask"`` branch and flipping a KRW buy budget into a coin
 market sell order.
 """
+
 from __future__ import annotations
 
 import json
@@ -15,7 +16,6 @@ from pycex.exceptions import InvalidOrderError
 from pycex.exchanges.bithumb import Bithumb
 from pycex.exchanges.korbit import Korbit
 from pycex.exchanges.upbit import Upbit
-
 
 ADAPTERS = [
     ("upbit", lambda: Upbit(api_key="k", secret="s")),
