@@ -175,6 +175,12 @@ class Upbit(KrwV1Mixin, BaseExchange):
         """
         if client_order_id is not None and not _IDENTIFIER_RE.fullmatch(client_order_id):
             raise InvalidOrderError(_IDENTIFIER_ERROR, exchange="upbit")
+        if not isinstance(side, str) or side.lower() not in ("buy", "sell"):
+            raise InvalidOrderError(f"invalid order side: {side!r} (expected 'buy' or 'sell')", exchange="upbit")
+        if not isinstance(order_type, str) or order_type.lower() not in ("limit", "market"):
+            raise InvalidOrderError(
+                f"invalid order type: {order_type!r} (expected 'limit' or 'market')", exchange="upbit"
+            )
         native = self.to_native(symbol)
         canonical_side = side.lower()
         canonical_type = order_type.lower()

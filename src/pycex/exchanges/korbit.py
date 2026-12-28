@@ -270,6 +270,12 @@ class Korbit(BaseExchange):
         """
         if client_order_id is not None and not _CLIENT_ORDER_ID_RE.fullmatch(client_order_id):
             raise InvalidOrderError("client_order_id must match [0-9a-zA-Z.:_-]{1,36}", exchange="korbit")
+        if not isinstance(side, str) or side.lower() not in ("buy", "sell"):
+            raise InvalidOrderError(f"invalid order side: {side!r} (expected 'buy' or 'sell')", exchange="korbit")
+        if not isinstance(order_type, str) or order_type.lower() not in ("limit", "market"):
+            raise InvalidOrderError(
+                f"invalid order type: {order_type!r} (expected 'limit' or 'market')", exchange="korbit"
+            )
         native = self.to_native(symbol)
         canonical_side = side.lower()
         canonical_type = order_type.lower()
